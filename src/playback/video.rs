@@ -1,85 +1,55 @@
 //! A video-type wallpaper player. Decode is shared through `super::decoder`;
-//! completed frames are uploaded to the same GPU used by the desktop output.
+//! completed frames are converted to the compositor's image format on the GPU.
 
 use std::{path::Path, time::Duration};
 
-use super::decoder::{VideoDecoder, VideoInfo};
+use super::decoder::VideoDecoder;
 use crate::render::{Frame, Gpu};
 use anyhow::Result;
 
 pub(crate) struct VideoPlayer {
     decoder: VideoDecoder,
-    uploaded: Option<(Duration, Frame)>,
-    clock: PlaybackClock,
+    uploaded: Option<Uploaded>,
 }
 
-#[derive(Default)]
-struct PlaybackClock {
-    paused_at: Option<Duration>,
-    paused_duration: Duration,
+/// The last converted frame, reused while neither the frame nor the output size
+/// changes.
+struct Uploaded {
+    timestamp: Duration,
+    size: (u32, u32),
+    frame: Frame,
 }
 
 impl VideoPlayer {
-    pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self> {
+    /// `max_fps` caps decoding at the rate the host presents at.
+    pub(crate) fn open(path: impl AsRef<Path>, max_fps: f64) -> Result<Self> {
         Ok(Self {
-            decoder: VideoDecoder::open(path)?,
+            decoder: VideoDecoder::open(path, max_fps)?,
             uploaded: None,
-            clock: PlaybackClock::default(),
         })
     }
 
-    pub(crate) fn info(&self) -> &VideoInfo {
-        self.decoder.info()
-    }
-
-    pub(crate) fn dimensions(&self) -> (u32, u32) {
-        (self.info().width, self.info().height)
-    }
-
-    /// `elapsed` is time since this player was started, measured by the host.
-    pub(crate) fn render(&mut self, gpu: &Gpu, elapsed: Duration) -> Result<Frame> {
-        let time = self.clock.time(elapsed);
+    /// `time` is playback time with paused periods already removed. `size` is
+    /// the output size to convert into, which the GPU pass also downscales to.
+    pub(crate) fn render(&mut self, gpu: &Gpu, time: Duration, size: (u32, u32)) -> Result<Frame> {
         let decoded = self.decoder.frame_at(time)?;
-        if let Some((timestamp, frame)) = &self.uploaded
-            && *timestamp == decoded.timestamp
+        let color = self.decoder.info().color;
+        let size = (size.0.max(1), size.1.max(1));
+        if let Some(uploaded) = &self.uploaded
+            && uploaded.timestamp == decoded.timestamp
+            && uploaded.size == size
         {
-            return Ok(frame.clone());
+            return Ok(uploaded.frame.clone());
         }
-        let frame = Frame {
-            image: gpu.upload_rgba(decoded.width, decoded.height, &decoded.rgba)?,
-        };
-        self.uploaded = Some((decoded.timestamp, frame.clone()));
+        let surface = gpu.upload_i420(decoded.width, decoded.height, &decoded.planes)?;
+        let image = gpu.convert_video(&surface, color, size.0, size.1)?;
+        let frame = Frame { image };
+        self.uploaded = Some(Uploaded {
+            timestamp: decoded.timestamp,
+            size,
+            frame: frame.clone(),
+        });
         Ok(frame)
-    }
-
-    pub(crate) fn pause(&mut self, elapsed: Duration) {
-        self.clock.pause(elapsed);
-    }
-
-    pub(crate) fn resume(&mut self, elapsed: Duration) {
-        self.clock.resume(elapsed);
-    }
-
-    pub(crate) fn is_paused(&self) -> bool {
-        self.clock.paused_at.is_some()
-    }
-}
-
-impl PlaybackClock {
-    fn time(&self, elapsed: Duration) -> Duration {
-        self.paused_at
-            .unwrap_or(elapsed)
-            .saturating_sub(self.paused_duration)
-    }
-
-    fn pause(&mut self, elapsed: Duration) {
-        self.paused_at.get_or_insert(elapsed);
-    }
-
-    fn resume(&mut self, elapsed: Duration) {
-        if let Some(paused_at) = self.paused_at.take() {
-            self.paused_duration += elapsed.saturating_sub(paused_at);
-        }
     }
 }
 
@@ -91,49 +61,16 @@ mod tests {
     use std::{process::Command, sync::Arc};
 
     #[test]
-    fn clock_freezes_until_resume_and_excludes_paused_time() {
-        let mut clock = PlaybackClock::default();
-        assert_eq!(clock.time(Duration::from_secs(2)), Duration::from_secs(2));
-        clock.pause(Duration::from_secs(2));
-        clock.pause(Duration::from_secs(5));
-        assert_eq!(clock.time(Duration::from_secs(8)), Duration::from_secs(2));
-        clock.resume(Duration::from_secs(8));
-        assert_eq!(clock.time(Duration::from_secs(8)), Duration::from_secs(2));
-        assert_eq!(clock.time(Duration::from_secs(9)), Duration::from_secs(3));
-        assert!(clock.paused_at.is_none());
-    }
-
-    #[test]
-    fn clock_accumulates_multiple_pauses_and_ignores_duplicate_resume() {
-        let mut clock = PlaybackClock::default();
-        clock.resume(Duration::from_secs(1));
-        clock.pause(Duration::from_secs(2));
-        clock.resume(Duration::from_secs(5));
-        clock.resume(Duration::from_secs(6));
-        clock.pause(Duration::from_secs(7));
-        clock.resume(Duration::from_secs(11));
-        assert_eq!(clock.time(Duration::from_secs(12)), Duration::from_secs(5));
-    }
-
-    #[test]
-    fn clock_saturates_when_host_time_moves_backwards() {
-        let mut clock = PlaybackClock::default();
-        clock.pause(Duration::from_secs(5));
-        clock.resume(Duration::from_secs(2));
-        assert_eq!(clock.time(Duration::from_secs(3)), Duration::from_secs(3));
-        clock.pause(Duration::from_secs(5));
-        clock.resume(Duration::from_secs(10));
-        assert_eq!(clock.time(Duration::from_secs(1)), Duration::ZERO);
-    }
-
-    #[test]
     #[ignore = "requires FFmpeg and a GPU adapter, including software renderer"]
-    fn playback_reuses_uploads_and_freezes_frames_while_paused() -> Result<()> {
-        let output = Command::new("ffmpeg").args([
-            "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-            "color=c=red:s=8x8:r=4:d=0.5[r];color=c=blue:s=8x8:r=4:d=0.5[b];[r][b]concat=n=2:v=1:a=0",
-            "-c:v", "ffv1", "-f", "matroska", "pipe:1",
-        ]).output().context("generate video fixture with FFmpeg")?;
+    fn reuses_uploads_and_converts_at_the_output_size() -> Result<()> {
+        let output = Command::new("ffmpeg")
+            .args([
+                "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "color=c=red:s=8x8:r=4:d=0.5[r];color=c=blue:s=8x8:r=4:d=0.5[b];[r][b]concat=n=2:v=1:a=0",
+                "-c:v", "ffv1", "-f", "matroska", "pipe:1",
+            ])
+            .output()
+            .context("generate video fixture with FFmpeg")?;
         ensure!(
             output.status.success(),
             "FFmpeg fixture generation failed: {}",
@@ -141,32 +78,42 @@ mod tests {
         );
         let file = MediaFile::from_bytes(&output.stdout)?;
         let gpu = Gpu::headless()?;
-        let mut player = VideoPlayer::open(file.path())?;
-        assert_eq!(player.dimensions(), (8, 8));
-        assert!(!player.is_paused());
-        let first = player.render(&gpu, Duration::ZERO)?;
-        let same = player.render(&gpu, Duration::from_millis(100))?;
-        assert!(Arc::ptr_eq(&first.image, &same.image));
-        let red = gpu.read_rgba(&first)?;
-        assert!(red[0] > 240 && red[2] < 20);
+        let mut player = VideoPlayer::open(file.path(), 4.)?;
+        assert_eq!(
+            (player.decoder.info().width, player.decoder.info().height),
+            (8, 8)
+        );
 
-        player.pause(Duration::from_millis(100));
-        player.pause(Duration::from_secs(2));
-        assert!(player.is_paused());
-        let frozen = player.render(&gpu, Duration::from_secs(3))?;
-        assert!(Arc::ptr_eq(&first.image, &frozen.image));
-        player.resume(Duration::from_secs(3));
-        player.resume(Duration::from_secs(3));
-        assert!(!player.is_paused());
-        let resumed = player.render(&gpu, Duration::from_secs(3))?;
-        assert!(Arc::ptr_eq(&first.image, &resumed.image));
-        let next = player.render(&gpu, Duration::from_millis(3650))?;
+        let first = player.render(&gpu, Duration::ZERO, (8, 8))?;
+        let same = player.render(&gpu, Duration::from_millis(100), (8, 8))?;
+        assert!(
+            Arc::ptr_eq(&first.image, &same.image),
+            "same frame re-uploads"
+        );
+        let red = gpu.read_rgba(&first)?;
+        assert!(red[0] > 200 && red[2] < 60, "first frame was {red:?}");
+
+        // The fixture holds red for the first half second, then blue.
+        let next = player.render(&gpu, Duration::from_millis(600), (8, 8))?;
         assert!(!Arc::ptr_eq(&first.image, &next.image));
         let blue = gpu.read_rgba(&next)?;
-        assert!(blue[0] < 20 && blue[2] > 240);
-        let looped = player.render(&gpu, Duration::from_millis(4150))?;
-        let red = gpu.read_rgba(&looped)?;
-        assert!(red[0] > 240 && red[2] < 20);
+        assert!(blue[2] > 200 && blue[0] < 60, "second frame was {blue:?}");
+
+        // A size change converts the same frame again at the new target size.
+        let small = player.render(&gpu, Duration::from_millis(600), (4, 2))?;
+        assert!(!Arc::ptr_eq(&next.image, &small.image));
+        assert_eq!(
+            (small.image.width, small.image.height),
+            (4, 2),
+            "the conversion pass scales to the output"
+        );
+
+        let looped = player.render(&gpu, Duration::from_millis(1100), (8, 8))?;
+        let red_again = gpu.read_rgba(&looped)?;
+        assert!(
+            red_again[0] > 200 && red_again[2] < 60,
+            "looped frame was {red_again:?}"
+        );
         Ok(())
     }
 }

@@ -45,9 +45,21 @@ impl Default for OutputOptions {
     }
 }
 
+/// What the host asks the renderer for on each frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameRequest {
+    /// Seconds since playback started.
+    pub(crate) elapsed: f64,
+    /// Output size in pixels, which video frames are converted for.
+    pub(crate) size: (u32, u32),
+    /// False while the output is hidden or fully covered. Renderers should stop
+    /// their work at that point and return no frame.
+    pub(crate) visible: bool,
+}
+
 pub(crate) fn run<F>(options: OutputOptions, render: F) -> Result<()>
 where
-    F: FnMut(&Gpu, f64, (u32, u32)) -> Result<Frame> + 'static,
+    F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
     if options.width == 0 || options.height == 0 || options.fps == 0 {
         bail!("output dimensions and frame rate must be greater than zero");

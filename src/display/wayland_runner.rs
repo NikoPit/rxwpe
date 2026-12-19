@@ -1,5 +1,5 @@
 use super::{
-    OutputOptions, Presenter,
+    FrameRequest, OutputOptions, Presenter,
     wayland::{WaylandEvent, WaylandHost},
 };
 use crate::render::{Frame, Gpu};
@@ -11,7 +11,7 @@ use std::{
 
 pub(crate) fn run<F>(options: OutputOptions, mut render: F) -> Result<()>
 where
-    F: FnMut(&Gpu, f64, (u32, u32)) -> Result<Frame> + 'static,
+    F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
     let mut host = WaylandHost::new(options.display.as_deref())?;
     let initial = loop {
@@ -43,11 +43,19 @@ where
         if let Some(wait) = next_frame.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
         }
+        // Wayland does not report occlusion, so playback stays visible here.
         let frame = render(
             &presenter.gpu,
-            start.elapsed().as_secs_f64(),
-            presenter.size(),
+            super::FrameRequest {
+                elapsed: start.elapsed().as_secs_f64(),
+                size: presenter.size(),
+                visible: true,
+            },
         )?;
+        let Some(frame) = frame else {
+            std::thread::sleep(interval);
+            continue;
+        };
         host.request_frame()?;
         let committed = presenter.present(&frame)?;
         host.flush()?;

@@ -84,7 +84,20 @@ mod tests {
         )?;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-        let player = AudioPlayback::open_with(&path, b"audio", true, 0.5)?;
+        // Another test thread forking between writing this script and executing
+        // it makes the kernel report ETXTBSY, so retry that race instead of
+        // failing the suite whenever tests run in parallel.
+        let mut attempts = 0;
+        let player = loop {
+            match AudioPlayback::open_with(&path, b"audio", true, 0.5) {
+                Ok(player) => break player,
+                Err(error) if text_file_busy(&error) && attempts < 40 => {
+                    attempts += 1;
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => return Err(error),
+            }
+        };
         for _ in 0..50 {
             if log.exists() {
                 break;
@@ -101,5 +114,16 @@ mod tests {
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(log);
         Ok(())
+    }
+
+    /// Linux and macOS both report ETXTBSY as OS error 26 when a file is
+    /// executed while another thread still holds it open for writing.
+    fn text_file_busy(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+                == Some(26)
+        })
     }
 }
