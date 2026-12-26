@@ -5,7 +5,7 @@ Play Wallpaper Engine wallpapers on Linux and macOS.
 ## Supported platforms
 
 - macOS
-- Linux with a Wayland compositor that supports layer-shell
+- Linux with X11 or a Wayland compositor that supports layer-shell
 
 ## Get started
 

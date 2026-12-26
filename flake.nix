@@ -46,6 +46,11 @@
           # Use the default shell for development with hardware acceleration.
           ci = pkgs.mkShell {
             inputsFrom = [ default ];
+            packages = [
+              pkgs.xvfb-run
+              pkgs.xprop
+              pkgs.xwd
+            ];
             inherit (default) LD_LIBRARY_PATH;
             # Use Mesa from the same nixpkgs as the shell's GL loader.
             LIBGL_ALWAYS_SOFTWARE = "1";

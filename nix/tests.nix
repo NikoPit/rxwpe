@@ -103,7 +103,10 @@ let
           Description = "rxwpe wallpaper";
           After = [ "graphical-session.target" ];
           PartOf = [ "graphical-session.target" ];
-          ConditionEnvironment = "WAYLAND_DISPLAY";
+          ConditionEnvironment = [
+            "|WAYLAND_DISPLAY"
+            "|DISPLAY"
+          ];
         };
         Service = {
           ExecStart = "\"${executable}\" \"123456789\"";

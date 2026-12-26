@@ -23,6 +23,11 @@ where
     if !options.window {
         super::macos::configure_event_loop(&mut builder);
     }
+    #[cfg(target_os = "linux")]
+    if !options.window {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        builder.with_x11();
+    }
     let event_loop = builder.build().context("create window event loop")?;
     let mut app = App::new(options, render);
     event_loop
@@ -62,7 +67,7 @@ impl Target {
 }
 
 enum Output {
-    Preview(Target),
+    Window(Target),
     #[cfg(target_os = "macos")]
     Desktop(super::macos::DesktopDisplay),
 }
@@ -74,12 +79,12 @@ impl Output {
             return super::macos::DesktopDisplay::new(event_loop, options).map(Self::Desktop);
         }
         let window = create_window(event_loop, options)?;
-        Ok(Self::Preview(Target::new(window, options.scale, None)?))
+        Ok(Self::Window(Target::new(window, options.scale, None)?))
     }
 
     fn presenter(&self) -> &Presenter<'_> {
         match self {
-            Self::Preview(target) => &target.presenter,
+            Self::Window(target) => &target.presenter,
             #[cfg(target_os = "macos")]
             Self::Desktop(display) => display.presenter(),
         }
@@ -87,7 +92,7 @@ impl Output {
 
     fn resize(&mut self, id: WindowId, size: PhysicalSize<u32>) {
         match self {
-            Self::Preview(target) => {
+            Self::Window(target) => {
                 if target.window.id() == id {
                     target.presenter.resize(size.width, size.height);
                 }
@@ -99,7 +104,7 @@ impl Output {
 
     fn present(&mut self, frame: &Frame) -> Result<()> {
         match self {
-            Self::Preview(target) => target.presenter.present(frame).map(|_| ()),
+            Self::Window(target) => target.presenter.present(frame).map(|_| ()),
             #[cfg(target_os = "macos")]
             Self::Desktop(display) => display.present(frame),
         }
@@ -138,7 +143,7 @@ where
     }
 
     fn occlusion_changed(&mut self, occluded: bool) {
-        // Occluding one Space must not pause the shared desktop player.
+        // Keep desktop playback running behind other windows.
         if !self.options.window {
             return;
         }
@@ -186,6 +191,10 @@ where
 }
 
 fn create_window(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Window> {
+    #[cfg(target_os = "linux")]
+    if !options.window {
+        return super::x11::create_window(event_loop, options);
+    }
     event_loop
         .create_window(
             Window::default_attributes()
@@ -225,7 +234,7 @@ where
             }
             WindowEvent::Occluded(occluded) => self.occlusion_changed(occluded),
             WindowEvent::RedrawRequested => {
-                if let Some(Output::Preview(target)) = &self.output
+                if let Some(Output::Window(target)) = &self.output
                     && target.window.id() == id
                     && let Err(error) = self.draw()
                 {
@@ -259,7 +268,7 @@ where
         let needs_hidden_frame = !self.visible && !self.hidden_delivered;
         if let Some(output) = self.output.as_ref().filter(|_| due || needs_hidden_frame) {
             match output {
-                Output::Preview(target) => target.window.request_redraw(),
+                Output::Window(target) => target.window.request_redraw(),
                 // A desktop may have no NSWindow to deliver redraw events.
                 #[cfg(target_os = "macos")]
                 Output::Desktop(_) => {

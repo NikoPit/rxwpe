@@ -46,3 +46,7 @@ jobs:
       - name: Test rendering and video playback with software OpenGL
         # The ci shell forces software rendering for CI tests only.
         run: nix develop .#ci -c cargo test --locked -- --ignored
+      - name: Test X11 desktop playback on a virtual display
+        run: |
+          nix develop .#ci -c cargo build --locked
+          nix develop .#ci -c xvfb-run -a -s "-screen 0 640x480x24" bash .github/test-x11.sh
