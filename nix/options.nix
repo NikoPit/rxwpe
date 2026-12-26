@@ -19,7 +19,7 @@ let
       example = "DP-1";
       description = ''
         A display name, or a zero-based index on macOS.
-        Null uses the primary display on macOS and lets the compositor choose on Wayland.
+        Null uses the primary display on macOS and X11 and lets the compositor choose on Wayland.
       '';
     };
     assets = lib.mkOption {

@@ -11,6 +11,8 @@ mod wayland;
 #[cfg(target_os = "linux")]
 mod wayland_runner;
 mod window;
+#[cfg(target_os = "linux")]
+mod x11;
 
 #[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
 pub(crate) enum ScaleMode {
@@ -73,10 +75,38 @@ where
     }
     #[cfg(target_os = "linux")]
     {
-        wayland_runner::run(options, render)
+        let set = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+        match linux_backend(
+            set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"),
+            set("DISPLAY"),
+        )? {
+            LinuxBackend::Wayland => wayland_runner::run(options, render),
+            LinuxBackend::X11 => window::run(options, render),
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    bail!("desktop playback requires Linux with Wayland or macOS; use --window for a preview")
+    bail!(
+        "desktop playback requires Linux with Wayland or X11, or macOS; use --window for a preview"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum LinuxBackend {
+    Wayland,
+    X11,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_backend(wayland: bool, x11: bool) -> Result<LinuxBackend> {
+    // XWayland also sets DISPLAY in a Wayland session.
+    match (wayland, x11) {
+        (true, _) => Ok(LinuxBackend::Wayland),
+        (false, true) => Ok(LinuxBackend::X11),
+        (false, false) => {
+            bail!("no desktop session found: set WAYLAND_DISPLAY, WAYLAND_SOCKET or DISPLAY")
+        }
+    }
 }
 
 pub(crate) struct Presenter<'a> {
@@ -194,6 +224,14 @@ fn scaled_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linux_desktop_prefers_wayland_over_xwayland() {
+        assert_eq!(linux_backend(true, true).unwrap(), LinuxBackend::Wayland);
+        assert_eq!(linux_backend(true, false).unwrap(), LinuxBackend::Wayland);
+        assert_eq!(linux_backend(false, true).unwrap(), LinuxBackend::X11);
+        assert!(linux_backend(false, false).is_err());
+    }
+
     #[test]
     fn scaling_keeps_aspect_ratio_and_distinguishes_crop() {
         let fit = scaled_size(1920, 1080, 1000, 1000, ScaleMode::Fit);
