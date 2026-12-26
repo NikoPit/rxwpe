@@ -1,9 +1,10 @@
 # rxwpe
 
-Play Wallpaper Engine wallpapers on Linux and macOS.
+Play Wallpaper Engine wallpapers on Linux, macOS and Windows.
 
 ## Supported platforms
 
+- Windows 10 and 11 with Windows Explorer (experimental)
 - macOS
 - Linux with a Wayland compositor that supports layer-shell
 
@@ -14,6 +15,8 @@ Install Rust and FFmpeg with `ffplay`, then run this from the repository directo
 ```sh
 cargo install --path . --locked
 ```
+
+On Windows, see [Windows wallpaper setup](docs/usage.md#windows-wallpaper-setup) for FFmpeg and Steam library paths.
 
 On macOS, follow [macOS wallpaper setup](docs/usage.md#macos-wallpaper-setup) to prepare your files and play them by directory path.
 

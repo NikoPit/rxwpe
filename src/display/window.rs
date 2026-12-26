@@ -61,17 +61,22 @@ impl Target {
     }
 }
 
+#[cfg(target_os = "macos")]
+use super::macos::DesktopDisplay;
+#[cfg(windows)]
+use super::windows::DesktopDisplay;
+
 enum Output {
     Preview(Target),
-    #[cfg(target_os = "macos")]
-    Desktop(super::macos::DesktopDisplay),
+    #[cfg(any(target_os = "macos", windows))]
+    Desktop(DesktopDisplay),
 }
 
 impl Output {
     fn new(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Self> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if !options.window {
-            return super::macos::DesktopDisplay::new(event_loop, options).map(Self::Desktop);
+            return DesktopDisplay::new(event_loop, options).map(Self::Desktop);
         }
         let window = create_window(event_loop, options)?;
         Ok(Self::Preview(Target::new(window, options.scale, None)?))
@@ -80,7 +85,7 @@ impl Output {
     fn presenter(&self) -> &Presenter<'_> {
         match self {
             Self::Preview(target) => &target.presenter,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Self::Desktop(display) => display.presenter(),
         }
     }
@@ -92,7 +97,7 @@ impl Output {
                     target.presenter.resize(size.width, size.height);
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Self::Desktop(display) => display.resize(id, size),
         }
     }
@@ -100,7 +105,7 @@ impl Output {
     fn present(&mut self, frame: &Frame) -> Result<()> {
         match self {
             Self::Preview(target) => target.presenter.present(frame).map(|_| ()),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Self::Desktop(display) => display.present(frame),
         }
     }
@@ -211,6 +216,8 @@ where
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match event {
+            #[cfg(windows)]
+            WindowEvent::Destroyed if !self.options.window => event_loop.exit(),
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
@@ -244,7 +251,7 @@ where
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(Output::Desktop(display)) = &mut self.output {
             if display.stopping() {
                 event_loop.exit();
@@ -260,8 +267,8 @@ where
         if let Some(output) = self.output.as_ref().filter(|_| due || needs_hidden_frame) {
             match output {
                 Output::Preview(target) => target.window.request_redraw(),
-                // A desktop may have no NSWindow to deliver redraw events.
-                #[cfg(target_os = "macos")]
+                // Drive desktop playback even when the OS suppresses redraws.
+                #[cfg(any(target_os = "macos", windows))]
                 Output::Desktop(_) => {
                     if let Err(error) = self.draw() {
                         self.fail(event_loop, error);

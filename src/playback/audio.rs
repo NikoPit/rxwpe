@@ -54,7 +54,7 @@ impl Drop for AudioPlayback {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{
@@ -65,7 +65,6 @@ mod tests {
         time::Duration,
     };
 
-    #[cfg(unix)]
     #[test]
     fn owns_player_lifecycle_and_packed_asset() -> Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);

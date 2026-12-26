@@ -4,6 +4,17 @@ use anyhow::{Result, bail};
 
 pub(crate) fn libraries(explicit: &[PathBuf]) -> Vec<PathBuf> {
     let mut result = explicit.to_vec();
+    #[cfg(windows)]
+    for base in ["ProgramFiles(x86)", "ProgramFiles"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+    {
+        let root = PathBuf::from(base).join("Steam");
+        if !result.contains(&root) {
+            result.push(root);
+        }
+    }
+    #[cfg(not(windows))]
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         for relative in default_library_paths() {
             let root = home.join(relative);
@@ -15,6 +26,7 @@ pub(crate) fn libraries(explicit: &[PathBuf]) -> Vec<PathBuf> {
     result
 }
 
+#[cfg(not(windows))]
 fn default_library_paths() -> &'static [&'static str] {
     #[cfg(target_os = "macos")]
     {
