@@ -24,19 +24,7 @@ where
         super::macos::configure_event_loop(&mut builder);
     }
     let event_loop = builder.build().context("create window event loop")?;
-    let mut app = App {
-        options,
-        render,
-        window: None,
-        presenter: None,
-        #[cfg(target_os = "macos")]
-        desktop_display: None,
-        start: Instant::now(),
-        next_frame: Instant::now(),
-        visible: true,
-        hidden_delivered: false,
-        error: None,
-    };
+    let mut app = App::new(options, render);
     event_loop
         .run_app(&mut app)
         .context("run window event loop")?;
@@ -55,7 +43,7 @@ struct App<F> {
     desktop_display: Option<super::macos::DesktopDisplay>,
     start: Instant,
     next_frame: Instant,
-    /// False while the output is fully covered or hidden.
+    /// False only while a preview is occluded. Desktop playback stays active.
     visible: bool,
     /// Whether the hidden state was already delivered, so the player paused
     /// exactly once instead of drawing forever behind other windows.
@@ -67,6 +55,37 @@ impl<F> App<F>
 where
     F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
+    fn new(options: OutputOptions, render: F) -> Self {
+        Self {
+            options,
+            render,
+            window: None,
+            presenter: None,
+            #[cfg(target_os = "macos")]
+            desktop_display: None,
+            start: Instant::now(),
+            next_frame: Instant::now(),
+            visible: true,
+            hidden_delivered: false,
+            error: None,
+        }
+    }
+
+    fn occlusion_changed(&mut self, occluded: bool) {
+        // The macOS desktop window spans all Spaces. Keep its playback clock
+        // and frame schedule running even when AppKit reports it as covered.
+        if !self.options.window {
+            return;
+        }
+        self.visible = !occluded;
+        if !self.visible {
+            // Deliver one hidden frame so the player can pause now, then
+            // stop drawing until the output is visible again.
+            self.hidden_delivered = false;
+        }
+        self.next_frame = Instant::now();
+    }
+
     fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         #[cfg(target_os = "macos")]
         let desktop = !self.options.window;
@@ -147,15 +166,7 @@ where
                     presenter.resize(size.width, size.height);
                 }
             }
-            WindowEvent::Occluded(occluded) => {
-                self.visible = !occluded;
-                if !self.visible {
-                    // Deliver one hidden frame so the player can pause now, then
-                    // stop drawing until the output is visible again.
-                    self.hidden_delivered = false;
-                }
-                self.next_frame = Instant::now();
-            }
+            WindowEvent::Occluded(occluded) => self.occlusion_changed(occluded),
             WindowEvent::RedrawRequested => {
                 let Some(presenter) = &mut self.presenter else {
                     return;
@@ -201,13 +212,47 @@ where
         if let Some(window) = self.window.as_ref().filter(|_| due || needs_hidden_frame) {
             window.request_redraw();
         }
-        // Keep waking while hidden so display changes are still picked up, but
-        // never redraw once the pause was delivered.
+        // A covered preview only needs one redraw to deliver the pause.
         let control = if self.visible {
             self.next_frame
         } else {
             Instant::now() + Duration::from_secs(1)
         };
         event_loop.set_control_flow(ControlFlow::WaitUntil(control));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_keeps_its_frame_schedule_across_occlusion_changes() {
+        let mut app = App::new(OutputOptions::default(), |_, _| unreachable!());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        app.next_frame = deadline;
+
+        for occluded in [true, false] {
+            app.occlusion_changed(occluded);
+            assert!(app.visible);
+            assert_eq!(app.next_frame, deadline);
+        }
+    }
+
+    #[test]
+    fn preview_pauses_when_covered_and_resumes_when_uncovered() {
+        let options = OutputOptions {
+            window: true,
+            ..Default::default()
+        };
+        let mut app = App::new(options, |_, _| unreachable!());
+        for _ in 0..2 {
+            app.occlusion_changed(true);
+            assert!(!app.visible);
+            assert!(!app.hidden_delivered);
+            app.hidden_delivered = true;
+            app.occlusion_changed(false);
+            assert!(app.visible);
+        }
     }
 }

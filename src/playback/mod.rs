@@ -16,10 +16,7 @@ mod video;
 use scene::ScenePlayer;
 use video::VideoPlayer;
 
-/// Playback time that excludes the periods when the output was hidden.
-///
-/// Hosts pause while the output is invisible, so unwatching a wallpaper resumes
-/// where it stopped instead of jumping forward by the hidden time.
+/// Playback time excluding periods when the host paused the preview.
 #[derive(Default)]
 struct PlaybackClock {
     paused_at: Option<Duration>,
