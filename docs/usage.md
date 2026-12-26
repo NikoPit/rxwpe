@@ -71,6 +71,8 @@ Steam does not need to be installed on your Mac for playback by directory path. 
 
 For Home Manager, set `settings.wallpaper` and `settings.assets` to the corresponding absolute paths on your Mac. See [Nix configuration](nix.md) for an example using local files.
 
+On macOS, the desktop wallpaper keeps rendering at the configured frame rate across Spaces, even when other windows cover it completely. This can increase power use. A `--window` preview still pauses when fully covered.
+
 ## Choose a display
 
 Without `--display`, macOS uses the primary display and Wayland lets the compositor choose. Each process displays one wallpaper on one display.

@@ -52,8 +52,8 @@ pub(crate) struct FrameRequest {
     pub(crate) elapsed: f64,
     /// Output size in pixels, which video frames are converted for.
     pub(crate) size: (u32, u32),
-    /// False while the output is hidden or fully covered. Renderers should stop
-    /// their work at that point and return no frame.
+    /// False when a covered preview should pause and return no frame.
+    /// Desktop outputs stay active even when fully covered.
     pub(crate) visible: bool,
 }
 
