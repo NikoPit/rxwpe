@@ -14,15 +14,34 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
+use crate::render::{YuvColor, i420_len};
+
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const STDERR_LIMIT: usize = 16 * 1024;
+
+/// The hardware decoder tried before software decoding, and disabled for the
+/// rest of the session once FFmpeg rejects it.
+///
+/// Only macOS is wired here. Linux needs a VAAPI device before the same
+/// fallback can be trusted, which is a follow-up that can verify it there.
+const HARDWARE_DECODER: Option<&str> = if cfg!(target_os = "macos") {
+    Some("videotoolbox")
+} else {
+    None
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct VideoInfo {
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// Frame rate stored in the file.
     pub(crate) frames_per_second: f64,
+    /// Rate the stream is decoded at. Frames above the presented rate would be
+    /// decoded only to be thrown away, so this never exceeds the host's rate.
+    pub(crate) decode_rate: f64,
     pub(crate) duration: Option<Duration>,
+    /// Matrix that turns the decoded planes back into the source's colours.
+    pub(crate) color: YuvColor,
 }
 
 #[derive(Debug, Clone)]
@@ -31,7 +50,8 @@ pub(crate) struct DecodedFrame {
     pub(crate) height: u32,
     /// Playback time, including loops, rather than the timestamp in the file.
     pub(crate) timestamp: Duration,
-    pub(crate) rgba: Arc<[u8]>,
+    /// Tightly packed I420 planes: luma, then half-resolution U and V.
+    pub(crate) planes: Arc<[u8]>,
 }
 
 /// A looping decoder with at most two completed frames waiting in memory.
@@ -44,10 +64,14 @@ pub(crate) struct VideoDecoder {
     info: VideoInfo,
     stream: Option<DecodeStream>,
     current: Option<(u64, DecodedFrame)>,
+    /// Cleared after FFmpeg rejects the hardware decoder for this file.
+    hardware: Option<&'static str>,
 }
 
 impl VideoDecoder {
-    pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self> {
+    /// Opens a decoder that decodes no faster than `max_fps`, the rate the host
+    /// presents at.
+    pub(crate) fn open(path: impl AsRef<Path>, max_fps: f64) -> Result<Self> {
         let path = path
             .as_ref()
             .canonicalize()
@@ -57,25 +81,27 @@ impl VideoDecoder {
             "video path is not a regular file: {}",
             path.display()
         );
-        let info = probe(&path)?;
+        ensure!(
+            max_fps.is_finite() && max_fps > 0.,
+            "decode frame rate must be greater than zero"
+        );
+        let mut info = probe(&path)?;
+        info.decode_rate = info.frames_per_second.min(max_fps);
         Ok(Self {
             path,
             info,
             stream: None,
             current: None,
+            hardware: HARDWARE_DECODER,
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Only the playback controls query video metadata.")
-    )]
     pub(crate) fn info(&self) -> &VideoInfo {
         &self.info
     }
 
     pub(crate) fn frame_at(&mut self, elapsed: Duration) -> Result<DecodedFrame> {
-        let frame_number = (elapsed.as_secs_f64() * self.info.frames_per_second).floor();
+        let frame_number = (elapsed.as_secs_f64() * self.info.decode_rate).floor();
         ensure!(
             frame_number < u64::MAX as f64,
             "video playback time is too large"
@@ -90,23 +116,55 @@ impl VideoDecoder {
             None => true,
             Some((number, _)) => {
                 frame_number < *number
-                    || frame_number - *number > (self.info.frames_per_second * 2.0) as u64
+                    || frame_number - *number > (self.info.decode_rate * 2.0) as u64
             }
         };
         if restart || self.stream.is_none() {
             // Kill the previous process before starting another one.
-            self.stream = None;
-            self.stream = Some(DecodeStream::start(&self.path, &self.info, frame_number)?);
+            self.start_stream(frame_number)?;
         }
-        let stream = self.stream.as_mut().expect("stream was created");
         loop {
-            let frame = stream.next()?;
-            let number = stream.next_frame - 1;
+            let received = {
+                let stream = self.stream.as_mut().expect("stream was created");
+                stream.next()
+            };
+            let frame = match received {
+                Ok(frame) => frame,
+                Err(error) => match self.hardware.take() {
+                    // A hardware decoder can refuse a single stream even when the
+                    // platform supports it. Restart once in software rather than
+                    // failing the wallpaper.
+                    Some(hardware) => {
+                        eprintln!("warning: {hardware} decoding failed, using software: {error}");
+                        self.start_stream(frame_number)?;
+                        continue;
+                    }
+                    None => return Err(error),
+                },
+            };
+            let number = self
+                .stream
+                .as_ref()
+                .expect("stream exists while decoding")
+                .next_frame
+                - 1;
             self.current = Some((number, frame.clone()));
             if number >= frame_number {
                 return Ok(frame);
             }
         }
+    }
+
+    /// Replaces the running stream, with FFmpeg seeking to `first_frame`.
+    fn start_stream(&mut self, first_frame: u64) -> Result<()> {
+        self.stream = None;
+        self.stream = Some(DecodeStream::start(
+            &self.path,
+            &self.info,
+            self.hardware,
+            first_frame,
+        )?);
+        Ok(())
     }
 }
 
@@ -124,6 +182,8 @@ struct ProbeStream {
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
     duration: Option<String>,
+    color_space: Option<String>,
+    color_range: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -139,7 +199,7 @@ fn probe(path: &Path) -> Result<VideoInfo> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,duration:format=duration",
+            "stream=width,height,avg_frame_rate,r_frame_rate,duration,color_space,color_range:format=duration",
             "-of",
             "json",
         ])
@@ -186,7 +246,9 @@ fn probe(path: &Path) -> Result<VideoInfo> {
         width,
         height,
         frames_per_second,
+        decode_rate: frames_per_second,
         duration,
+        color: YuvColor::from_ffprobe(stream.color_space.as_deref(), stream.color_range.as_deref()),
     })
 }
 
@@ -209,10 +271,7 @@ fn parse_duration(text: &str) -> Option<Duration> {
 
 fn frame_bytes(width: u32, height: u32) -> Result<usize> {
     ensure!(width > 0 && height > 0, "video has zero dimensions");
-    let bytes = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .context("video dimensions overflow")?;
+    let bytes = i420_len(width, height).context("video dimensions overflow")?;
     ensure!(
         bytes <= MAX_FRAME_BYTES,
         "video frame exceeds the 256 MiB limit"
@@ -231,19 +290,31 @@ struct DecodeStream {
 }
 
 impl DecodeStream {
-    fn start(path: &Path, info: &VideoInfo, first_frame: u64) -> Result<Self> {
-        let seconds = first_frame as f64 / info.frames_per_second;
+    fn start(
+        path: &Path,
+        info: &VideoInfo,
+        hardware: Option<&str>,
+        first_frame: u64,
+    ) -> Result<Self> {
+        let seconds = first_frame as f64 / info.decode_rate;
         let seek = info
             .duration
             .map_or(seconds, |duration| seconds % duration.as_secs_f64());
-        let mut child = Command::new("ffmpeg")
+        let mut command = Command::new("ffmpeg");
+        command.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+        ]);
+        if let Some(hardware) = hardware {
+            // An input option, so it has to precede the file it decodes.
+            command.args(["-hwaccel", hardware]);
+        }
+        command
             .args([
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-threads",
-                "2",
                 "-stream_loop",
                 "-1",
                 "-ss",
@@ -259,15 +330,16 @@ impl DecodeStream {
                 "-sn",
                 "-dn",
                 "-vf",
-                &format!("fps={:.12}", info.frames_per_second),
+                &format!("fps={:.12}", info.decode_rate),
                 "-pix_fmt",
-                "rgba",
+                "yuv420p",
                 "-threads",
                 "2",
                 "-f",
                 "rawvideo",
                 "pipe:1",
-            ])
+            ]);
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -330,7 +402,7 @@ impl DecodeStream {
             .as_ref()
             .expect("receiver exists while decoding")
             .recv_timeout(Duration::from_secs(15));
-        let rgba = match received {
+        let planes = match received {
             Ok(Ok(frame)) => frame,
             Ok(Err(error)) => bail!("{error}: {}", self.error_log()),
             Err(RecvTimeoutError::Timeout) => bail!(
@@ -341,14 +413,13 @@ impl DecodeStream {
                 return Err(anyhow!("FFmpeg frame reader stopped: {}", self.error_log()));
             }
         };
-        let timestamp =
-            Duration::from_secs_f64(self.next_frame as f64 / self.info.frames_per_second);
+        let timestamp = Duration::from_secs_f64(self.next_frame as f64 / self.info.decode_rate);
         self.next_frame += 1;
         Ok(DecodedFrame {
             width: self.info.width,
             height: self.info.height,
             timestamp,
-            rgba,
+            planes,
         })
     }
 
@@ -398,8 +469,12 @@ mod tests {
             "-c:v", "ffv1", "-y"]).arg(&path).status()?;
         ensure!(status.success(), "cannot generate video fixture");
         let outcome = (|| -> Result<()> {
-            let mut decoder = VideoDecoder::open(&path)?;
+            let mut decoder = VideoDecoder::open(&path, 60.)?;
             assert_eq!((decoder.info().width, decoder.info().height), (8, 8));
+            // The fixture runs at 4 frames per second, so the presented rate does
+            // not clamp it.
+            assert_eq!(decoder.info().decode_rate, 4.);
+            assert_eq!(VideoDecoder::open(&path, 2.)?.info().decode_rate, 2.);
             for (seconds, red) in [
                 (0.0, true),
                 (0.75, false),
@@ -408,14 +483,70 @@ mod tests {
                 (0.0, true),
             ] {
                 let frame = decoder.frame_at(Duration::from_secs_f64(seconds))?;
-                assert_eq!(frame.rgba.len(), 8 * 8 * 4);
-                if red {
-                    assert!(frame.rgba[0] > 240 && frame.rgba[1] < 20 && frame.rgba[2] < 20);
-                } else {
-                    assert!(frame.rgba[0] < 20 && frame.rgba[1] < 20 && frame.rgba[2] > 240);
-                }
-                assert_eq!(frame.rgba[3], 255);
+                // 8x8 luma followed by one 4x4 plane per colour component.
+                let planes = frame.planes.as_ref();
+                assert_eq!(planes.len(), 64 + 2 * 16);
+                // Red and blue differ in their dominant chroma plane, which also
+                // proves the planes arrive in I420 order.
+                let (u, v) = (&planes[64..80], &planes[80..96]);
+                let dominant = if red { v } else { u };
+                assert!(
+                    dominant.iter().all(|byte| *byte > 200),
+                    "expected {} chroma, got {dominant:?}",
+                    if red { "red" } else { "blue" }
+                );
             }
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(path);
+        outcome
+    }
+
+    #[test]
+    fn packs_odd_dimensions_like_ffmpeg() -> Result<()> {
+        if Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("FFmpeg unavailable; skipping media integration test");
+            return Ok(());
+        }
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("rxwpe-odd-{}-{suffix}.mkv", std::process::id()));
+        // FFV1 keeps the odd size; H.264 would refuse yuv420p here.
+        let status = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=5x5:r=4:d=0.5",
+                "-c:v",
+                "ffv1",
+                "-y",
+            ])
+            .arg(&path)
+            .status()?;
+        ensure!(status.success(), "cannot generate odd-sized fixture");
+        let outcome = (|| -> Result<()> {
+            let mut decoder = VideoDecoder::open(&path, 4.)?;
+            let frame = decoder.frame_at(Duration::ZERO)?;
+            // Reading a frame of the promised length is the assertion: a different
+            // packing would desynchronise the stream on the next frame.
+            assert_eq!(
+                frame.planes.len(),
+                frame_bytes(5, 5)?,
+                "FFmpeg did not pack a 5x5 I420 frame as expected"
+            );
+            assert_eq!(
+                decoder.frame_at(Duration::from_millis(250))?.timestamp,
+                Duration::from_millis(250)
+            );
             Ok(())
         })();
         let _ = std::fs::remove_file(path);

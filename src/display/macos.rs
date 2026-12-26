@@ -1,6 +1,6 @@
 //! AppKit desktop windows. All calls run on winit's main event-loop thread.
 
-use super::OutputOptions;
+use super::{FrameRequest, OutputOptions};
 use crate::render::{Frame, Gpu};
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
@@ -28,7 +28,7 @@ unsafe extern "C" {
 
 pub(crate) fn run<F>(options: OutputOptions, render: F) -> Result<()>
 where
-    F: FnMut(&Gpu, f64, (u32, u32)) -> Result<Frame> + 'static,
+    F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
     super::window::run(options, render)
 }

@@ -12,6 +12,9 @@ pub(crate) const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8U
 mod bloom;
 #[expect(dead_code, reason = "Custom shader rendering is not implemented yet.")]
 mod shader;
+mod video;
+
+pub(crate) use video::{YuvColor, i420_len};
 
 pub(crate) struct Gpu {
     _instance: Arc<wgpu::Instance>,
@@ -20,6 +23,7 @@ pub(crate) struct Gpu {
     pub(crate) queue: Arc<wgpu::Queue>,
     compositor: Compositor,
     bloom: bloom::Bloom,
+    video: video::VideoProcessor,
 }
 
 pub(crate) struct GpuImage {
@@ -117,6 +121,7 @@ impl Gpu {
             .context("create GPU device")?;
         let compositor = Compositor::new(&device, FRAME_FORMAT);
         let bloom = bloom::Bloom::new(&device);
+        let video = video::VideoProcessor::new(&device);
         Ok(Arc::new(Self {
             _instance: instance,
             adapter: Arc::new(adapter),
@@ -124,6 +129,7 @@ impl Gpu {
             queue: Arc::new(queue),
             compositor,
             bloom,
+            video,
         }))
     }
 

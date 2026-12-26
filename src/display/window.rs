@@ -1,4 +1,4 @@
-use super::{OutputOptions, Presenter};
+use super::{FrameRequest, OutputOptions, Presenter};
 use crate::render::{Frame, Gpu};
 use anyhow::{Context, Result};
 use std::{
@@ -16,7 +16,7 @@ use winit::{
 
 pub(crate) fn run<F>(options: OutputOptions, render: F) -> Result<()>
 where
-    F: FnMut(&Gpu, f64, (u32, u32)) -> Result<Frame> + 'static,
+    F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
     let mut builder = EventLoop::builder();
     #[cfg(target_os = "macos")]
@@ -33,6 +33,8 @@ where
         desktop_display: None,
         start: Instant::now(),
         next_frame: Instant::now(),
+        visible: true,
+        hidden_delivered: false,
         error: None,
     };
     event_loop
@@ -53,12 +55,17 @@ struct App<F> {
     desktop_display: Option<super::macos::DesktopDisplay>,
     start: Instant,
     next_frame: Instant,
+    /// False while the output is fully covered or hidden.
+    visible: bool,
+    /// Whether the hidden state was already delivered, so the player paused
+    /// exactly once instead of drawing forever behind other windows.
+    hidden_delivered: bool,
     error: Option<anyhow::Error>,
 }
 
 impl<F> App<F>
 where
-    F: FnMut(&Gpu, f64, (u32, u32)) -> Result<Frame> + 'static,
+    F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
     fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         #[cfg(target_os = "macos")]
@@ -114,7 +121,7 @@ fn create_window(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Resul
 
 impl<F> ApplicationHandler for App<F>
 where
-    F: FnMut(&Gpu, f64, (u32, u32)) -> Result<Frame> + 'static,
+    F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let initialized = if self.window.is_some() {
@@ -140,20 +147,43 @@ where
                     presenter.resize(size.width, size.height);
                 }
             }
+            WindowEvent::Occluded(occluded) => {
+                self.visible = !occluded;
+                if !self.visible {
+                    // Deliver one hidden frame so the player can pause now, then
+                    // stop drawing until the output is visible again.
+                    self.hidden_delivered = false;
+                }
+                self.next_frame = Instant::now();
+            }
             WindowEvent::RedrawRequested => {
                 let Some(presenter) = &mut self.presenter else {
                     return;
                 };
-                let size = presenter.size();
-                let result =
-                    (self.render)(&presenter.gpu, self.start.elapsed().as_secs_f64(), size)
-                        .and_then(|frame| presenter.present(&frame));
-                if let Err(error) = result {
+                let request = FrameRequest {
+                    elapsed: self.start.elapsed().as_secs_f64(),
+                    size: presenter.size(),
+                    visible: self.visible,
+                };
+                let frame = match (self.render)(&presenter.gpu, request) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        self.fail(event_loop, error);
+                        return;
+                    }
+                };
+                if let Some(frame) = frame
+                    && let Err(error) = presenter.present(&frame)
+                {
                     self.fail(event_loop, error);
                     return;
                 }
-                self.next_frame =
-                    Instant::now() + Duration::from_secs_f64(1. / self.options.fps as f64);
+                if self.visible {
+                    self.next_frame =
+                        Instant::now() + Duration::from_secs_f64(1. / self.options.fps as f64);
+                } else {
+                    self.hidden_delivered = true;
+                }
             }
             _ => {}
         }
@@ -166,13 +196,18 @@ where
                 return;
             }
         }
-        if let Some(window) = self
-            .window
-            .as_ref()
-            .filter(|_| Instant::now() >= self.next_frame)
-        {
+        let due = self.visible && Instant::now() >= self.next_frame;
+        let needs_hidden_frame = !self.visible && !self.hidden_delivered;
+        if let Some(window) = self.window.as_ref().filter(|_| due || needs_hidden_frame) {
             window.request_redraw();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+        // Keep waking while hidden so display changes are still picked up, but
+        // never redraw once the pause was delivered.
+        let control = if self.visible {
+            self.next_frame
+        } else {
+            Instant::now() + Duration::from_secs(1)
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(control));
     }
 }

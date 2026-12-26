@@ -68,6 +68,7 @@ fn run_with_args(args: Args, output: &mut impl Write) -> Result<()> {
     }
     // Initialize a player lazily using the device selected for the output surface.
     let mut player = None;
+    let decode_fps = args.fps as f64;
     let options = OutputOptions {
         window: args.window,
         width: args.size.0,
@@ -77,14 +78,20 @@ fn run_with_args(args: Args, output: &mut impl Write) -> Result<()> {
         scale: args.scale,
         display: args.display,
     };
-    crate::display::run(options, move |gpu, elapsed, _size| {
+    crate::display::run(options, move |gpu, request| {
         if player.is_none() {
-            player = Some(Player::open(&project, gpu, args.allow_partial)?);
+            player = Some(Player::open(&project, gpu, args.allow_partial, decode_fps)?);
         }
-        player
-            .as_mut()
-            .context("player was not initialized")?
-            .render(gpu, Duration::from_secs_f64(elapsed))
+        let player = player.as_mut().context("player was not initialized")?;
+        let elapsed = Duration::from_secs_f64(request.elapsed);
+        if !request.visible {
+            // A hidden output needs no frames. Pausing here keeps playback from
+            // resuming at the point it would have reached while invisible.
+            player.pause(elapsed);
+            return Ok(None);
+        }
+        player.resume(elapsed);
+        player.render(gpu, elapsed, request.size).map(Some)
     })
 }
 

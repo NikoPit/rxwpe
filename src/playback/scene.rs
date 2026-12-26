@@ -2,13 +2,18 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use super::{audio::AudioPlayback, decoder::VideoDecoder, file::MediaFile, particles};
+use super::{
+    audio::AudioPlayback,
+    decoder::{DecodedFrame, VideoDecoder},
+    file::MediaFile,
+    particles,
+};
 use crate::project::{
     Project,
     scene::{BlendMode, SceneDocument},
     texture::{decode_texture, video_texture},
 };
-use crate::render::{Blend, Frame, Gpu, GpuImage, Layer};
+use crate::render::{Blend, Frame, Gpu, GpuImage, Layer, YuvColor};
 use anyhow::{Context, Result, ensure};
 
 pub(crate) struct ScenePlayer {
@@ -29,8 +34,20 @@ struct VideoTexture {
     _file: MediaFile,
 }
 
+/// Converts a decoded frame into a scene texture at its decoded size.
+fn upload_frame(gpu: &Gpu, decoded: &DecodedFrame, color: YuvColor) -> Result<Arc<GpuImage>> {
+    let surface = gpu.upload_i420(decoded.width, decoded.height, &decoded.planes)?;
+    gpu.convert_video(&surface, color, decoded.width, decoded.height)
+}
+
 impl ScenePlayer {
-    pub(crate) fn open(project: &Project, gpu: &Gpu, allow_partial: bool) -> Result<Self> {
+    /// `max_fps` caps video decoding at the rate the host presents at.
+    pub(crate) fn open(
+        project: &Project,
+        gpu: &Gpu,
+        allow_partial: bool,
+        max_fps: f64,
+    ) -> Result<Self> {
         let document = SceneDocument::load(project)?;
         ensure!(
             allow_partial || document.warnings.is_empty(),
@@ -54,9 +71,9 @@ impl ScenePlayer {
                 let bytes = project.assets.read(&image.texture)?;
                 let texture = if let Some(payload) = video_texture(&bytes)? {
                     let file = MediaFile::from_bytes(payload)?;
-                    let mut decoder = VideoDecoder::open(file.path())?;
+                    let mut decoder = VideoDecoder::open(file.path(), max_fps)?;
                     let decoded = decoder.frame_at(Duration::ZERO)?;
-                    let texture = gpu.upload_rgba(decoded.width, decoded.height, &decoded.rgba)?;
+                    let texture = upload_frame(gpu, &decoded, decoder.info().color)?;
                     video_indices.insert(image.texture.clone(), videos.len());
                     videos.push(VideoTexture {
                         decoder,
@@ -187,7 +204,7 @@ impl ScenePlayer {
         for video in &mut self.videos {
             let decoded = video.decoder.frame_at(elapsed)?;
             if decoded.timestamp != video.timestamp {
-                let texture = gpu.upload_rgba(decoded.width, decoded.height, &decoded.rgba)?;
+                let texture = upload_frame(gpu, &decoded, video.decoder.info().color)?;
                 for index in &video.layers {
                     self.layers[*index].image = texture.clone();
                 }
