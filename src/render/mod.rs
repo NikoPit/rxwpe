@@ -1,7 +1,7 @@
 //! Shared GPU device, uploaded images, and textured-quad composition.
 
 use std::sync::Arc;
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 use std::sync::mpsc;
 
 use anyhow::{Context, Result, bail};
@@ -225,7 +225,7 @@ impl Gpu {
         Ok(Frame { image })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn read_rgba(&self, frame: &Frame) -> Result<Vec<u8>> {
         let width = frame.width();
         let height = frame.height();

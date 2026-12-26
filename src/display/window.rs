@@ -239,13 +239,25 @@ where
             _ => {}
         }
     }
+    #[cfg(target_os = "macos")]
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // AppKit termination can end the process before run_app returns.
+        if let Some(Output::Desktop(display)) = &mut self.output {
+            display.restore_pictures();
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
-        if let Some(Output::Desktop(display)) = &mut self.output
-            && let Err(error) = display.refresh(event_loop, &self.options)
-        {
-            self.fail(event_loop, error);
-            return;
+        if let Some(Output::Desktop(display)) = &mut self.output {
+            if display.stopping() {
+                event_loop.exit();
+                return;
+            }
+            if let Err(error) = display.refresh(event_loop, &self.options) {
+                self.fail(event_loop, error);
+                return;
+            }
         }
         let due = self.visible && Instant::now() >= self.next_frame;
         let needs_hidden_frame = !self.visible && !self.hidden_delivered;

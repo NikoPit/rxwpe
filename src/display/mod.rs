@@ -134,6 +134,22 @@ impl<'a> Presenter<'a> {
     pub(crate) fn size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
     }
+    fn output_layer(&self, frame: &Frame) -> Layer {
+        let (width, height) = self.size();
+        let [draw_width, draw_height] =
+            scaled_size(frame.width(), frame.height(), width, height, self.scale);
+        Layer {
+            corners: None,
+            uv: [0., 0., 1., 1.],
+            image: frame.image.clone(),
+            center: [width as f32 / 2., height as f32 / 2.],
+            size: [draw_width, draw_height],
+            rotation: 0.,
+            color: [1.; 4],
+            blend: Blend::Replace,
+        }
+    }
+
     /// Returns false if no buffer was committed and the caller should retry.
     pub(crate) fn present(&mut self, frame: &Frame) -> Result<bool> {
         let target = match self.surface.get_current_texture() {
@@ -146,18 +162,7 @@ impl<'a> Presenter<'a> {
             Err(error) => return Err(error).context("acquire output frame"),
         };
         let (width, height) = self.size();
-        let [draw_width, draw_height] =
-            scaled_size(frame.width(), frame.height(), width, height, self.scale);
-        let layer = Layer {
-            corners: None,
-            uv: [0., 0., 1., 1.],
-            image: frame.image.clone(),
-            center: [width as f32 / 2., height as f32 / 2.],
-            size: [draw_width, draw_height],
-            rotation: 0.,
-            color: [1.; 4],
-            blend: Blend::Replace,
-        };
+        let layer = self.output_layer(frame);
         let view = target
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
