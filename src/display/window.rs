@@ -1,4 +1,4 @@
-use super::{FrameRequest, OutputOptions, Presenter};
+use super::{FrameRequest, OutputOptions, Presenter, ScaleMode};
 use crate::render::{Frame, Gpu};
 use anyhow::{Context, Result};
 use std::{
@@ -34,13 +34,82 @@ where
     Ok(())
 }
 
+/// Each window owns a surface. All surfaces use one device so a single
+/// rendered frame can be presented without copying it back to the CPU.
+pub(super) struct Target {
+    pub(super) window: Arc<Window>,
+    pub(super) presenter: Presenter<'static>,
+}
+
+impl Target {
+    pub(super) fn new(window: Window, scale: ScaleMode, shared: Option<&Arc<Gpu>>) -> Result<Self> {
+        let window = Arc::new(window);
+        let size = window.inner_size();
+        let instance = match shared {
+            Some(gpu) => gpu.instance.clone(),
+            None => Arc::new(wgpu::Instance::new(&wgpu::InstanceDescriptor::default())),
+        };
+        let surface = instance
+            .create_surface(window.clone())
+            .context("create window GPU surface")?;
+        let gpu = match shared {
+            Some(gpu) => gpu.clone(),
+            None => pollster::block_on(Gpu::from_instance(instance, Some(&surface)))?,
+        };
+        let presenter = Presenter::new(gpu, surface, size.width, size.height, scale)?;
+        Ok(Self { window, presenter })
+    }
+}
+
+enum Output {
+    Preview(Target),
+    #[cfg(target_os = "macos")]
+    Desktop(super::macos::DesktopDisplay),
+}
+
+impl Output {
+    fn new(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if !options.window {
+            return super::macos::DesktopDisplay::new(event_loop, options).map(Self::Desktop);
+        }
+        let window = create_window(event_loop, options)?;
+        Ok(Self::Preview(Target::new(window, options.scale, None)?))
+    }
+
+    fn primary(&self) -> &Target {
+        match self {
+            Self::Preview(target) => target,
+            #[cfg(target_os = "macos")]
+            Self::Desktop(display) => display.primary(),
+        }
+    }
+
+    fn resize(&mut self, id: WindowId, size: PhysicalSize<u32>) {
+        match self {
+            Self::Preview(target) => {
+                if target.window.id() == id {
+                    target.presenter.resize(size.width, size.height);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Desktop(display) => display.resize(id, size),
+        }
+    }
+
+    fn present(&mut self, frame: &Frame) -> Result<()> {
+        match self {
+            Self::Preview(target) => target.presenter.present(frame).map(|_| ()),
+            #[cfg(target_os = "macos")]
+            Self::Desktop(display) => display.present(frame),
+        }
+    }
+}
+
 struct App<F> {
     options: OutputOptions,
     render: F,
-    window: Option<Arc<Window>>,
-    presenter: Option<Presenter<'static>>,
-    #[cfg(target_os = "macos")]
-    desktop_display: Option<super::macos::DesktopDisplay>,
+    output: Option<Output>,
     start: Instant,
     next_frame: Instant,
     /// False only while a preview is occluded. Desktop playback stays active.
@@ -59,10 +128,7 @@ where
         Self {
             options,
             render,
-            window: None,
-            presenter: None,
-            #[cfg(target_os = "macos")]
-            desktop_display: None,
+            output: None,
             start: Instant::now(),
             next_frame: Instant::now(),
             visible: true,
@@ -72,8 +138,7 @@ where
     }
 
     fn occlusion_changed(&mut self, occluded: bool) {
-        // The macOS desktop window spans all Spaces. Keep its playback clock
-        // and frame schedule running even when AppKit reports it as covered.
+        // Occluding one Space must not pause the shared desktop player.
         if !self.options.window {
             return;
         }
@@ -87,37 +152,7 @@ where
     }
 
     fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        let desktop = !self.options.window;
-        #[cfg(target_os = "macos")]
-        let window = if desktop {
-            let (window, display) = super::macos::create_desktop_window(event_loop, &self.options)?;
-            self.desktop_display = Some(display);
-            window
-        } else {
-            create_window(event_loop, &self.options)?
-        };
-        #[cfg(not(target_os = "macos"))]
-        let window = create_window(event_loop, &self.options)?;
-        let window = Arc::new(window);
-        let size = window.inner_size();
-        let instance = Arc::new(wgpu::Instance::new(&wgpu::InstanceDescriptor::default()));
-        let surface = instance
-            .create_surface(window.clone())
-            .context("create window GPU surface")?;
-        let gpu = pollster::block_on(Gpu::from_instance(instance, Some(&surface)))?;
-        self.presenter = Some(Presenter::new(
-            gpu,
-            surface,
-            size.width,
-            size.height,
-            self.options.scale,
-        )?);
-        #[cfg(target_os = "macos")]
-        if desktop {
-            super::macos::show_desktop_window(&window)?;
-        }
-        self.window = Some(window);
+        self.output = Some(Output::new(event_loop, &self.options)?);
         self.start = Instant::now();
         self.next_frame = self.start;
         Ok(())
@@ -143,7 +178,7 @@ where
     F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let initialized = if self.window.is_some() {
+        let initialized = if self.output.is_some() {
             Ok(())
         } else {
             self.initialize(event_loop)
@@ -152,7 +187,7 @@ where
             self.fail(event_loop, error);
         }
     }
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. }
@@ -162,15 +197,20 @@ where
                 event_loop.exit()
             }
             WindowEvent::Resized(size) => {
-                if let Some(presenter) = &mut self.presenter {
-                    presenter.resize(size.width, size.height);
+                if let Some(output) = &mut self.output {
+                    output.resize(id, size);
                 }
             }
             WindowEvent::Occluded(occluded) => self.occlusion_changed(occluded),
             WindowEvent::RedrawRequested => {
-                let Some(presenter) = &mut self.presenter else {
+                let Some(output) = &mut self.output else {
                     return;
                 };
+                // Only one window drives playback, even during a Space transition.
+                if id != output.primary().window.id() {
+                    return;
+                }
+                let presenter = &output.primary().presenter;
                 let request = FrameRequest {
                     elapsed: self.start.elapsed().as_secs_f64(),
                     size: presenter.size(),
@@ -184,7 +224,7 @@ where
                     }
                 };
                 if let Some(frame) = frame
-                    && let Err(error) = presenter.present(&frame)
+                    && let Err(error) = output.present(&frame)
                 {
                     self.fail(event_loop, error);
                     return;
@@ -201,16 +241,16 @@ where
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
-        if let (Some(display), Some(window)) = (&mut self.desktop_display, &self.window) {
-            if let Err(error) = display.refresh(event_loop, window) {
-                self.fail(event_loop, error);
-                return;
-            }
+        if let Some(Output::Desktop(display)) = &mut self.output
+            && let Err(error) = display.refresh(event_loop, &self.options)
+        {
+            self.fail(event_loop, error);
+            return;
         }
         let due = self.visible && Instant::now() >= self.next_frame;
         let needs_hidden_frame = !self.visible && !self.hidden_delivered;
-        if let Some(window) = self.window.as_ref().filter(|_| due || needs_hidden_frame) {
-            window.request_redraw();
+        if let Some(output) = self.output.as_ref().filter(|_| due || needs_hidden_frame) {
+            output.primary().window.request_redraw();
         }
         // A covered preview only needs one redraw to deliver the pause.
         let control = if self.visible {
