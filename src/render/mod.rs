@@ -17,7 +17,7 @@ mod video;
 pub(crate) use video::{YuvColor, i420_len};
 
 pub(crate) struct Gpu {
-    _instance: Arc<wgpu::Instance>,
+    pub(crate) instance: Arc<wgpu::Instance>,
     pub(crate) adapter: Arc<wgpu::Adapter>,
     pub(crate) device: Arc<wgpu::Device>,
     pub(crate) queue: Arc<wgpu::Queue>,
@@ -123,7 +123,7 @@ impl Gpu {
         let bloom = bloom::Bloom::new(&device);
         let video = video::VideoProcessor::new(&device);
         Ok(Arc::new(Self {
-            _instance: instance,
+            instance,
             adapter: Arc::new(adapter),
             device: Arc::new(device),
             queue: Arc::new(queue),

@@ -1,20 +1,29 @@
 //! AppKit desktop windows. All calls run on winit's main event-loop thread.
 
-use super::{FrameRequest, OutputOptions};
+mod spaces;
+
+use self::spaces::{SpaceId, Spaces};
+use super::{FrameRequest, OutputOptions, window::Target};
 use crate::render::{Frame, Gpu};
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
-use objc2_app_kit::{NSScreen, NSView, NSWindow, NSWindowCollectionBehavior};
+use objc2_app_kit::{
+    NSScreen, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWindowOcclusionState,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use winit::{
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalSize},
     event_loop::{ActiveEventLoop, EventLoopBuilder},
     monitor::MonitorHandle,
     platform::macos::{
         ActivationPolicy, EventLoopBuilderExtMacOS, MonitorHandleExtMacOS, WindowAttributesExtMacOS,
     },
-    window::Window,
+    window::{Window, WindowId},
 };
 
 // CGWindowLevelKey's public desktop key. Query the level rather than relying on
@@ -40,74 +49,167 @@ pub(crate) fn configure_event_loop(builder: &mut EventLoopBuilder<()>) {
         .with_default_menu(false);
 }
 
-pub(crate) fn create_desktop_window(
-    event_loop: &ActiveEventLoop,
-    options: &OutputOptions,
-) -> Result<(Window, DesktopDisplay)> {
-    let monitor = select_monitor(event_loop, options.display.as_deref())?;
+fn screen_for(monitor: &MonitorHandle) -> Result<Retained<NSScreen>> {
     let screen_ptr = monitor
         .ns_screen()
         .context("selected display has no NSScreen")?;
     // SAFETY: winit supplies this NSScreen pointer on the main thread. Retain it
     // while reading the frame so a display notification cannot invalidate it.
-    let screen = unsafe { Retained::<NSScreen>::retain(screen_ptr.cast()) }
-        .context("selected display has no NSScreen")?;
-    let frame = screen.frame();
-    let window = event_loop
-        .create_window(
-            Window::default_attributes()
-                .with_title(&options.title)
-                .with_inner_size(LogicalSize::new(frame.size.width, frame.size.height))
-                .with_decorations(false)
-                .with_resizable(false)
-                .with_active(false)
-                .with_visible(false)
-                .with_has_shadow(false),
-        )
-        .context("create macOS desktop window")?;
-    let native = native_window(&window)?;
-    // One level above the system wallpaper and below desktop icons. Never use
-    // normal/fullscreen window levels for a background.
-    native.setLevel(unsafe { CGWindowLevelForKey(DESKTOP_WINDOW_LEVEL_KEY) } as isize + 1);
-    native.setIgnoresMouseEvents(true);
-    native.setMovable(false);
-    // Use NSScreen's frame directly. It is in AppKit points, including the menu
-    // bar and Dock areas, and handles mixed Retina/non-Retina display origins.
-    native.setFrame_display(frame, false);
-    // SAFETY: These flags do not change ownership or the window delegate. The
-    // window remains owned by winit and every call occurs on the main thread.
-    unsafe {
-        native.setHidesOnDeactivate(false);
-        native.setExcludedFromWindowsMenu(true);
-        native.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle
-                | NSWindowCollectionBehavior::FullScreenAuxiliary,
-        );
-    }
-    let display = DesktopDisplay {
-        monitor_id: monitor.native_id(),
-        frame: [
-            frame.origin.x,
-            frame.origin.y,
-            frame.size.width,
-            frame.size.height,
-        ],
-        next_check: Instant::now() + Duration::from_secs(1),
-    };
-    Ok((window, display))
+    unsafe { Retained::<NSScreen>::retain(screen_ptr.cast()) }
+        .context("selected display has no NSScreen")
 }
 
-/// Keep the selected display identity when macOS rearranges its screen list.
-pub(crate) struct DesktopDisplay {
+struct DesktopWindow {
+    target: Target,
+    native: Retained<NSWindow>,
+    space: Option<SpaceId>,
+    primed: bool,
+}
+
+impl DesktopWindow {
+    fn new(
+        event_loop: &ActiveEventLoop,
+        options: &OutputOptions,
+        screen: &NSScreen,
+        placement: Option<(&Spaces, SpaceId)>,
+        shared: Option<&Arc<Gpu>>,
+    ) -> Result<Self> {
+        let frame = screen.frame();
+        let window = event_loop
+            .create_window(
+                Window::default_attributes()
+                    .with_title(&options.title)
+                    .with_inner_size(LogicalSize::new(frame.size.width, frame.size.height))
+                    .with_decorations(false)
+                    .with_resizable(false)
+                    .with_active(false)
+                    .with_visible(false)
+                    .with_has_shadow(false),
+            )
+            .context("create macOS desktop window")?;
+        let native = native_window(&window)?;
+        // One level above the system wallpaper and below desktop icons. Never use
+        // normal/fullscreen window levels for a background.
+        native.setLevel(unsafe { CGWindowLevelForKey(DESKTOP_WINDOW_LEVEL_KEY) } as isize + 1);
+        native.setIgnoresMouseEvents(true);
+        native.setMovable(false);
+        // Use NSScreen's frame directly. It is in AppKit points, including the menu
+        // bar and Dock areas, and handles mixed Retina/non-Retina display origins.
+        native.setFrame_display(frame, false);
+        // SAFETY: These flags do not change ownership or the window delegate. The
+        // window remains owned by winit and every call occurs on the main thread.
+        unsafe {
+            native.setHidesOnDeactivate(false);
+            native.setExcludedFromWindowsMenu(true);
+            native.setAnimationBehavior(NSWindowAnimationBehavior::None);
+            let mut behavior = NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle
+                | NSWindowCollectionBehavior::FullScreenAuxiliary;
+            if placement.is_none() {
+                behavior |= NSWindowCollectionBehavior::CanJoinAllSpaces;
+            }
+            native.setCollectionBehavior(behavior);
+        }
+        let target = Target::new(window, options.scale, shared)?;
+        if let Some((spaces, id)) = placement {
+            spaces.assign(window_number(&native)?, id)?;
+        }
+        // SAFETY: Ordering after assignment keeps the new window off other Spaces.
+        // Unlike winit's set_visible this never makes the window key.
+        unsafe { native.orderFrontRegardless() };
+        if let Some((spaces, id)) = placement {
+            spaces.verify(window_number(&native)?, id)?;
+        }
+        Ok(Self {
+            target,
+            native,
+            space: placement.map(|(_, id)| id),
+            primed: false,
+        })
+    }
+}
+
+fn window_number(window: &NSWindow) -> Result<i32> {
+    // SAFETY: The NSWindow is owned by a live winit window on this thread.
+    let number = i32::try_from(unsafe { window.windowNumber() })?;
+    anyhow::ensure!(number > 0, "wallpaper window has no WindowServer number");
+    Ok(number)
+}
+
+pub(super) struct DesktopDisplay {
     monitor_id: u32,
     frame: [f64; 4],
     next_check: Instant,
+    spaces: Option<Spaces>,
+    windows: Vec<DesktopWindow>,
 }
 
 impl DesktopDisplay {
-    pub(crate) fn refresh(&mut self, event_loop: &ActiveEventLoop, window: &Window) -> Result<()> {
+    pub(super) fn new(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Self> {
+        let monitor = select_monitor(event_loop, options.display.as_deref())?;
+        let monitor_id = monitor.native_id();
+        let screen = screen_for(&monitor)?;
+        let frame = screen.frame();
+        let mut display = Self {
+            monitor_id,
+            frame: [
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+            ],
+            next_check: Instant::now() + Duration::from_secs(1),
+            spaces: match Spaces::load(monitor_id) {
+                Ok(spaces) => Some(spaces),
+                Err(error) => {
+                    eprintln!("Using one wallpaper window across Spaces: {error:#}");
+                    None
+                }
+            },
+            windows: Vec::new(),
+        };
+        display.sync_windows(event_loop, options, &screen)?;
+        Ok(display)
+    }
+
+    // Always populated after successful initialization. Keep a single redraw
+    // source even if the active Space changes or macOS reorders desktops.
+    pub(super) fn primary(&self) -> &Target {
+        &self.windows[0].target
+    }
+
+    pub(super) fn resize(&mut self, id: WindowId, size: PhysicalSize<u32>) {
+        if let Some(window) = self.windows.iter_mut().find(|w| w.target.window.id() == id) {
+            window.target.presenter.resize(size.width, size.height);
+            window.primed = false;
+        }
+    }
+
+    pub(super) fn present(&mut self, frame: &Frame) -> Result<()> {
+        for window in &mut self.windows {
+            // Seed every Space before the first switch. Update both sides of
+            // a transition when visible, and the active desktop even if covered.
+            // Other Spaces keep their last drawable.
+            // SAFETY: All windows are live and owned by this AppKit thread.
+            if !window.primed
+                || window.space.is_none()
+                || unsafe { window.native.isOnActiveSpace() }
+                || window
+                    .native
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::Visible)
+            {
+                window.primed = window.target.presenter.present(frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        options: &OutputOptions,
+    ) -> Result<()> {
         if Instant::now() < self.next_check {
             return Ok(());
         }
@@ -116,11 +218,7 @@ impl DesktopDisplay {
             .available_monitors()
             .find(|monitor| monitor.native_id() == self.monitor_id)
             .context("macOS wallpaper display was disconnected")?;
-        let screen_ptr = monitor.ns_screen().context("display has no NSScreen")?;
-        // SAFETY: As during creation, this is winit's live NSScreen pointer on
-        // the main thread. Retain it for the frame lookup.
-        let screen = unsafe { Retained::<NSScreen>::retain(screen_ptr.cast()) }
-            .context("display has no NSScreen")?;
+        let screen = screen_for(&monitor)?;
         let frame = screen.frame();
         let coordinates = [
             frame.origin.x,
@@ -129,17 +227,64 @@ impl DesktopDisplay {
             frame.size.height,
         ];
         if self.frame != coordinates {
-            native_window(window)?.setFrame_display(frame, false);
+            for window in &mut self.windows {
+                window.native.setFrame_display(frame, false);
+                window.primed = false;
+            }
             self.frame = coordinates;
+        }
+        self.sync_windows(event_loop, options, &screen)
+    }
+
+    fn sync_windows(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        options: &OutputOptions,
+        screen: &NSScreen,
+    ) -> Result<()> {
+        if let Some(spaces) = &self.spaces {
+            match sync_spaces(spaces, &mut self.windows, event_loop, options, screen) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    eprintln!("Using one wallpaper window across Spaces: {error:#}");
+                    self.spaces = None;
+                }
+            }
+        }
+        if self.windows.first().is_none_or(|w| w.space.is_some()) {
+            let shared = self.windows.first().map(|w| &w.target.presenter.gpu);
+            let fallback = DesktopWindow::new(event_loop, options, screen, None, shared)?;
+            self.windows = vec![fallback];
         }
         Ok(())
     }
 }
 
-pub(crate) fn show_desktop_window(window: &Window) -> Result<()> {
-    // SAFETY: The native window is valid on this main thread. Unlike winit's
-    // set_visible, orderFrontRegardless does not make it the key window.
-    unsafe { native_window(window)?.orderFrontRegardless() };
+fn sync_spaces(
+    spaces: &Spaces,
+    windows: &mut Vec<DesktopWindow>,
+    event_loop: &ActiveEventLoop,
+    options: &OutputOptions,
+    screen: &NSScreen,
+) -> Result<()> {
+    let ids = spaces.desktops()?;
+    // Add replacements before retiring old windows so even a complete change
+    // of Space IDs preserves the GPU used by the running player.
+    for &id in &ids {
+        if let Some(window) = windows.iter().find(|w| w.space == Some(id)) {
+            spaces.verify(window_number(&window.native)?, id)?;
+        } else {
+            let shared = windows.first().map(|w| &w.target.presenter.gpu);
+            windows.push(DesktopWindow::new(
+                event_loop,
+                options,
+                screen,
+                Some((spaces, id)),
+                shared,
+            )?);
+        }
+    }
+    windows.retain(|w| w.space.is_some_and(|id| ids.contains(&id)));
     Ok(())
 }
 

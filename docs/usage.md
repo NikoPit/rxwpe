@@ -71,7 +71,13 @@ Steam does not need to be installed on your Mac for playback by directory path. 
 
 For Home Manager, set `settings.wallpaper` and `settings.assets` to the corresponding absolute paths on your Mac. See [Nix configuration](nix.md) for an example using local files.
 
-On macOS, the desktop wallpaper keeps rendering at the configured frame rate across Spaces, even when other windows cover it completely. This can increase power use. A `--window` preview still pauses when fully covered.
+### Desktop Spaces
+
+On macOS, rxwpe creates a wallpaper window on each regular desktop Space of the selected display. This gives both desktops a wallpaper during the native slide animation. No window manager or extra flag is required. Full-screen apps do not get additional wallpaper windows.
+
+All windows share one player and GPU device. Each Space gets an initial frame and keeps its last frame while inactive. During a transition, both visible desktops can show the same rendered frame. The active desktop keeps rendering at the configured frame rate even when fully covered. This can increase power use, and each extra window uses GPU memory. A `--window` preview still pauses when fully covered.
+
+rxwpe checks for new or removed Spaces once a second. It loads private macOS SkyLight functions at runtime to assign its own windows. If the functions are unavailable or placement cannot be verified, rxwpe logs a warning and uses one window across all Spaces for the rest of the session. In that mode the system wallpaper may briefly appear during a switch.
 
 ## Choose a display
 
