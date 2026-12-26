@@ -28,6 +28,15 @@ jobs:
       - name: Check Rust formatting
         run: nix develop -c cargo fmt -- --check
 
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: cargo test --locked
+
   rendering:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

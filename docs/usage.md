@@ -4,7 +4,7 @@
 rxwpe [OPTIONS] <WALLPAPER>
 ```
 
-Desktop playback supports macOS and Linux with a Wayland compositor that supports layer-shell.
+Desktop playback supports Windows with Explorer, macOS and Linux with a Wayland compositor that supports layer-shell.
 
 ## Choose a wallpaper
 
@@ -42,6 +42,18 @@ rxwpe automatically finds Wallpaper Engine's shared assets in standard Steam lib
 rxwpe /path/to/wallpaper --assets /path/to/wallpaper_engine/assets
 ```
 
+## Windows wallpaper setup
+
+Use Windows 10 or 11 with Explorer running. Put the FFmpeg directory containing `ffmpeg.exe`, `ffprobe.exe` and `ffplay.exe` on your `PATH`. Download the wallpaper through Steam, then stop Wallpaper Engine before starting rxwpe.
+
+rxwpe checks the Steam folders under Program Files (x86) and Program Files. For another library, specify its root in PowerShell:
+
+```powershell
+rxwpe 123456789 --steam-library 'D:\SteamLibrary'
+```
+
+You can also pass a project directory and `--assets`. Desktop mode uses an undocumented Explorer wallpaper layer behind the icons. If your shell layout is unsupported, use `--window` to preview. Press Ctrl+C to stop playback. Restart rxwpe after restarting Explorer.
+
 ## macOS wallpaper setup
 
 Wallpaper Engine has no official macOS version, so you need to download the wallpaper and assets then transfer them to your macOS machine for it to work.
@@ -75,12 +87,19 @@ On macOS, the desktop wallpaper keeps rendering at the configured frame rate acr
 
 ## Choose a display
 
-Without `--display`, macOS uses the primary display and Wayland lets the compositor choose. Each process displays one wallpaper on one display.
+Without `--display`, Windows and macOS use the primary display and Wayland lets the compositor choose. Each process displays one wallpaper on one display.
 
 On Wayland, pass a display name:
 
 ```sh
 rxwpe /path/to/wallpaper --display DP-1
+```
+
+On Windows, pass a zero-based monitor index or a Windows device name. An invalid selection lists available names in index order.
+
+```powershell
+rxwpe 123456789 --display 0
+rxwpe 123456789 --display '\\.\DISPLAY2'
 ```
 
 On macOS, pass a display name or index, starting at zero:
@@ -89,7 +108,7 @@ On macOS, pass a display name or index, starting at zero:
 rxwpe /path/to/wallpaper --display 0
 ```
 
-On macOS, playback stops if the selected display disconnects. Press Ctrl+C to stop desktop playback manually.
+On Windows and macOS, playback stops if the selected display disconnects. Press Ctrl+C to stop desktop playback manually.
 
 ## Preview in a window
 

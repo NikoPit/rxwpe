@@ -32,7 +32,7 @@ struct Args {
     fps: u32,
     #[arg(long, value_enum, default_value = "fill")]
     scale: ScaleMode,
-    /// Display name, or a zero-based index on macOS. Defaults to the primary on macOS, compositor choice on Wayland.
+    /// Display name, or a zero-based index on macOS and Windows. Defaults to the primary display or compositor choice on Wayland.
     #[arg(long)]
     display: Option<String>,
     /// Preview supported scene layers while omitting unsupported behavior.

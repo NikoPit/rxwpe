@@ -11,6 +11,8 @@ mod wayland;
 #[cfg(target_os = "linux")]
 mod wayland_runner;
 mod window;
+#[cfg(windows)]
+mod windows;
 
 #[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
 pub(crate) enum ScaleMode {
@@ -75,8 +77,14 @@ where
     {
         wayland_runner::run(options, render)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    bail!("desktop playback requires Linux with Wayland or macOS; use --window for a preview")
+    #[cfg(windows)]
+    {
+        window::run(options, render)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    bail!(
+        "desktop playback requires Linux with Wayland, Windows or macOS; use --window for a preview"
+    )
 }
 
 pub(crate) struct Presenter<'a> {
