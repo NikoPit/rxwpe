@@ -73,14 +73,6 @@ For Home Manager, set `settings.wallpaper` and `settings.assets` to the correspo
 
 On macOS, the desktop wallpaper keeps rendering at the configured frame rate across Spaces, even when other windows cover it completely. This can increase power use. A `--window` preview still pauses when fully covered.
 
-### Switching Spaces on macOS
-
-macOS can show its own desktop picture while switching Spaces, especially with Reduce Motion enabled. During desktop playback, rxwpe automatically gives each regular Space on the selected display a live window and temporarily sets its system desktop picture to a still of the first rendered frame. New Spaces reuse that still. This works with either Reduce Motion setting. A `--window` preview leaves system pictures alone.
-
-Before changing pictures, rxwpe saves the wallpaper configuration and the still under `~/Library/Application Support/rxwpe/desktop-picture/`. On exit, including Ctrl+C and SIGTERM, it restores the selections it replaced and reloads the current user's WallpaperAgent. The desktop or a linked lock screen may briefly refresh. Pictures you choose during playback are preserved. After a crash or force quit, the still may remain until the next desktop playback retries recovery.
-
-This uses private macOS APIs. If they are unavailable, the configuration cannot be backed up safely, or another rxwpe process owns the backup, playback continues with a warning and the system picture may appear during transitions.
-
 ## Choose a display
 
 Without `--display`, macOS uses the primary display and Wayland lets the compositor choose. Each process displays one wallpaper on one display.
