@@ -21,7 +21,9 @@ pub(super) fn create_window(
             .with_context(|| format!("no active X11 output named {name:?}"))?,
         None => event_loop
             .primary_monitor()
-            .context("no primary X11 output")?,
+            // winit may synthesize a 1x1 primary when no outputs are active.
+            .filter(|primary| event_loop.available_monitors().any(|m| m == *primary))
+            .context("no active primary X11 output")?,
     };
     let window = event_loop
         .create_window(
