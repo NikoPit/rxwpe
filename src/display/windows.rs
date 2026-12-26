@@ -16,7 +16,7 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::{HWND, POINT},
-        Graphics::Gdi::ScreenToClient,
+        Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW, ScreenToClient},
         UI::WindowsAndMessaging::*,
     },
     core::w,
@@ -25,8 +25,41 @@ use winit::{
     dpi::PhysicalSize,
     event_loop::ActiveEventLoop,
     monitor::MonitorHandle,
+    platform::windows::MonitorHandleExtWindows,
     window::{Window, WindowId},
 };
+
+struct Display {
+    name: String,
+    origin: POINT,
+    size: PhysicalSize<u32>,
+}
+
+impl Display {
+    // winit's Windows name() and size() unwrap GetMonitorInfoW, which can
+    // fail after enumeration if the user disconnects a monitor.
+    fn snapshot(monitor: MonitorHandle) -> Option<Self> {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // MONITORINFOEXW begins with MONITORINFO and cbSize selects the extended form.
+        if unsafe { GetMonitorInfoW(monitor.hmonitor() as _, (&raw mut info).cast()) } == 0 {
+            return None;
+        }
+        let rect = info.monitorInfo.rcMonitor;
+        let end = info.szDevice.iter().position(|&c| c == 0)?;
+        Some(Self {
+            name: String::from_utf16_lossy(&info.szDevice[..end]),
+            origin: POINT {
+                x: rect.left,
+                y: rect.top,
+            },
+            size: PhysicalSize::new(
+                (rect.right - rect.left) as u32,
+                (rect.bottom - rect.top) as u32,
+            ),
+        })
+    }
+}
 
 struct Host {
     parent: HWND,
@@ -87,17 +120,13 @@ impl Host {
         bail!("Explorer has no supported wallpaper layer; use --window for a preview")
     }
 
-    fn place(&self, window: &Window, monitor: &MonitorHandle) -> Result<()> {
+    fn place(&self, window: &Window, monitor: &Display) -> Result<()> {
         let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
             bail!("expected a Win32 wallpaper window");
         };
         let hwnd = handle.hwnd.get() as HWND;
-        let position = monitor.position();
-        let size = monitor.size();
-        let mut origin = POINT {
-            x: position.x,
-            y: position.y,
-        };
+        let size = monitor.size;
+        let mut origin = monitor.origin;
         // Monitor coordinates can be negative. Child coordinates are relative
         // to the Explorer host, which may span the entire virtual desktop.
         unsafe {
@@ -124,6 +153,22 @@ impl Host {
         }
         Ok(())
     }
+}
+
+fn make_click_through(window: &Window) -> Result<()> {
+    window.set_cursor_hittest(false)?;
+    // winit enables WS_EX_LAYERED for click-through. Windows requires
+    // an explicit opacity before it can show a layered child.
+    let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
+        bail!("expected a Win32 wallpaper window");
+    };
+    unsafe {
+        ensure!(
+            SetLayeredWindowAttributes(handle.hwnd.get() as HWND, 0, 255, LWA_ALPHA) != 0,
+            "cannot set wallpaper opacity"
+        );
+    }
+    Ok(())
 }
 
 fn display_index(names: &[String], selector: &str) -> Result<usize> {
@@ -155,18 +200,18 @@ pub(super) struct DesktopDisplay {
 impl DesktopDisplay {
     pub(super) fn new(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Self> {
         let monitor = if let Some(selector) = &options.display {
-            let monitors: Vec<_> = event_loop.available_monitors().collect();
-            let names = monitors
-                .iter()
-                .map(|m| m.name().context("missing Windows display name"))
-                .collect::<Result<Vec<_>>>()?;
-            monitors[display_index(&names, selector)?].clone()
+            let mut monitors: Vec<_> = event_loop
+                .available_monitors()
+                .filter_map(Display::snapshot)
+                .collect();
+            let names: Vec<_> = monitors.iter().map(|m| m.name.clone()).collect();
+            monitors.swap_remove(display_index(&names, selector)?)
         } else {
             event_loop
                 .primary_monitor()
+                .and_then(Display::snapshot)
                 .context("no primary Windows display")?
         };
-        let name = monitor.name().context("missing Windows display name")?;
         let host = Host::find()?;
         let parent = NonZeroIsize::new(host.parent as isize).context("invalid desktop handle")?;
         let attributes = Window::default_attributes()
@@ -175,7 +220,7 @@ impl DesktopDisplay {
             .with_active(false)
             .with_decorations(false)
             .with_resizable(false)
-            .with_inner_size(monitor.size());
+            .with_inner_size(monitor.size);
         // The parent is an Explorer window found above, borrowed only to
         // create a WS_CHILD. Windows destroys the child if the host exits.
         let attributes = unsafe {
@@ -185,18 +230,7 @@ impl DesktopDisplay {
         let window = event_loop
             .create_window(attributes)
             .context("create Windows wallpaper")?;
-        window.set_cursor_hittest(false)?;
-        // winit enables WS_EX_LAYERED for click-through. Windows requires
-        // an explicit opacity before it can show a layered child.
-        let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
-            bail!("expected a Win32 wallpaper window");
-        };
-        unsafe {
-            ensure!(
-                SetLayeredWindowAttributes(handle.hwnd.get() as HWND, 0, 255, LWA_ALPHA) != 0,
-                "cannot set wallpaper opacity"
-            );
-        }
+        make_click_through(&window)?;
         host.place(&window, &monitor)?;
         let target = Target::new(window, options.scale, None)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -205,7 +239,7 @@ impl DesktopDisplay {
         Ok(Self {
             target,
             host,
-            name,
+            name: monitor.name,
             next_check: Instant::now(),
             stop,
         })
@@ -238,7 +272,8 @@ impl DesktopDisplay {
             self.next_check = Instant::now() + Duration::from_secs(1);
             let monitor = event_loop
                 .available_monitors()
-                .find(|m| m.name().as_ref() == Some(&self.name))
+                .filter_map(Display::snapshot)
+                .find(|m| m.name == self.name)
                 .context("Windows wallpaper display was disconnected")?;
             self.host.place(&self.target.window, &monitor)?;
         }
@@ -249,6 +284,41 @@ impl DesktopDisplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layered_child_accepts_opacity_without_an_explorer_session() -> Result<()> {
+        use winit::{event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows};
+
+        struct Probe;
+        impl winit::application::ApplicationHandler for Probe {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let hidden = Window::default_attributes()
+                    .with_visible(false)
+                    .with_active(false);
+                let parent = event_loop.create_window(hidden.clone()).unwrap();
+                let handle = parent.window_handle().unwrap();
+                // The parent outlives the child.
+                let attributes = unsafe { hidden.with_parent_window(Some(handle.as_raw())) };
+                let child = event_loop.create_window(attributes).unwrap();
+                make_click_through(&child).unwrap();
+                event_loop.exit();
+            }
+
+            fn window_event(
+                &mut self,
+                _: &ActiveEventLoop,
+                _: WindowId,
+                _: winit::event::WindowEvent,
+            ) {
+            }
+        }
+
+        EventLoop::builder()
+            .with_any_thread(true)
+            .build()?
+            .run_app(&mut Probe)?;
+        Ok(())
+    }
 
     #[test]
     fn selects_device_names_and_zero_based_indices() {

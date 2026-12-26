@@ -2,6 +2,11 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        // Layered child windows require Windows 8 or later compatibility.
+        embed_manifest::embed_manifest(embed_manifest::new_manifest("rxwpe"))
+            .expect("embed Windows compatibility manifest");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
