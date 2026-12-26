@@ -1,8 +1,12 @@
 //! AppKit desktop windows. All calls run on winit's main event-loop thread.
 
+mod pictures;
 mod spaces;
 
-use self::spaces::{SpaceId, Spaces};
+use self::{
+    pictures::Pictures,
+    spaces::{Desktop, SpaceId, Spaces},
+};
 use super::{FrameRequest, OutputOptions, window::Target};
 use crate::render::{Frame, Gpu};
 use anyhow::{Context, Result, bail};
@@ -13,7 +17,10 @@ use objc2_app_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use winit::{
@@ -141,6 +148,8 @@ pub(super) struct DesktopDisplay {
     frame: [f64; 4],
     next_check: Instant,
     spaces: Option<Spaces>,
+    pictures: Option<Pictures>,
+    stopping: Arc<AtomicBool>,
     windows: Vec<DesktopWindow>,
 }
 
@@ -150,7 +159,18 @@ impl DesktopDisplay {
         let monitor_id = monitor.native_id();
         let screen = screen_for(&monitor)?;
         let frame = screen.frame();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let flag = stopping.clone();
+        let pictures = match ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed)) {
+            Ok(()) => Some(Pictures::default()),
+            Err(error) => {
+                eprintln!("Cannot restore desktop pictures on termination: {error}");
+                None
+            }
+        };
         let mut display = Self {
+            stopping,
+            pictures,
             monitor_id,
             frame: [
                 frame.origin.x,
@@ -170,6 +190,14 @@ impl DesktopDisplay {
         };
         display.sync_windows(event_loop, options, &screen)?;
         Ok(display)
+    }
+
+    pub(super) fn restore_pictures(&mut self) {
+        self.pictures = None;
+    }
+
+    pub(super) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
     }
 
     // Always populated after successful initialization. Keep a single redraw
@@ -201,6 +229,14 @@ impl DesktopDisplay {
             {
                 window.primed = window.target.presenter.present(frame)?;
             }
+        }
+        if self.windows[0].primed
+            && let Some(pictures) = &mut self.pictures
+            && let Err(error) =
+                pictures.start(self.monitor_id, &self.windows[0].target.presenter, frame)
+        {
+            eprintln!("Cannot prepare desktop picture: {error:#}");
+            self.pictures = None;
         }
         Ok(())
     }
@@ -244,13 +280,22 @@ impl DesktopDisplay {
     ) -> Result<()> {
         if let Some(spaces) = &self.spaces {
             match sync_spaces(spaces, &mut self.windows, event_loop, options, screen) {
-                Ok(()) => return Ok(()),
+                Ok(desktops) => {
+                    if let Some(pictures) = &mut self.pictures
+                        && let Err(error) = pictures.update(&desktops)
+                    {
+                        eprintln!("Cannot synchronize desktop pictures: {error:#}");
+                        self.pictures = None;
+                    }
+                    return Ok(());
+                }
                 Err(error) => {
                     eprintln!("Using one wallpaper window across Spaces: {error:#}");
                     self.spaces = None;
                 }
             }
         }
+        self.pictures = None;
         if self.windows.first().is_none_or(|w| w.space.is_some()) {
             let shared = self.windows.first().map(|w| &w.target.presenter.gpu);
             let fallback = DesktopWindow::new(event_loop, options, screen, None, shared)?;
@@ -266,11 +311,11 @@ fn sync_spaces(
     event_loop: &ActiveEventLoop,
     options: &OutputOptions,
     screen: &NSScreen,
-) -> Result<()> {
-    let ids = spaces.desktops()?;
+) -> Result<Vec<Desktop>> {
+    let desktops = spaces.desktops()?;
     // Add replacements before retiring old windows so even a complete change
     // of Space IDs preserves the GPU used by the running player.
-    for &id in &ids {
+    for &Desktop { id, .. } in &desktops {
         if let Some(window) = windows.iter().find(|w| w.space == Some(id)) {
             spaces.verify(window_number(&window.native)?, id)?;
         } else {
@@ -284,8 +329,8 @@ fn sync_spaces(
             )?);
         }
     }
-    windows.retain(|w| w.space.is_some_and(|id| ids.contains(&id)));
-    Ok(())
+    windows.retain(|w| desktops.iter().any(|d| Some(d.id) == w.space));
+    Ok(desktops)
 }
 
 fn native_window(window: &Window) -> Result<Retained<NSWindow>> {

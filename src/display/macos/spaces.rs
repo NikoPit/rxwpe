@@ -22,6 +22,13 @@ unsafe extern "C" {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SpaceId(u64);
 
+#[derive(Debug, PartialEq)]
+pub(super) struct Desktop {
+    pub id: SpaceId,
+    // The primary desktop can have an empty UUID. A missing key is different.
+    pub uuid: Option<String>,
+}
+
 type MainConnection = unsafe extern "C" fn() -> i32;
 type CopyDisplays = unsafe extern "C" fn(i32) -> CFArrayRef;
 type MoveWindows = unsafe extern "C" fn(i32, CFArrayRef, u64);
@@ -63,12 +70,12 @@ impl Spaces {
         })
     }
 
-    pub(super) fn desktops(&self) -> Result<Vec<SpaceId>> {
+    pub(super) fn desktops(&self) -> Result<Vec<Desktop>> {
         // SAFETY: The Copy function returns an owned CF array or null.
         let displays = unsafe { (self.copy_displays)(self.connection) };
         ensure!(!displays.is_null(), "cannot enumerate displays");
         let displays = unsafe { copied_array(displays) }?;
-        desktop_ids(&displays, &self.display)
+        desktops_for_display(&displays, &self.display)
     }
 
     /// Only call for a newly created, still hidden wallpaper window.
@@ -143,7 +150,7 @@ fn field<T: ConcreteCFType>(dict: &CFDictionary, key: &str) -> Result<T> {
     )
 }
 
-fn desktop_ids(displays: &CFArray, uuid: &CFString) -> Result<Vec<SpaceId>> {
+fn desktops_for_display(displays: &CFArray, uuid: &CFString) -> Result<Vec<Desktop>> {
     for entry in displays {
         let display = value::<CFDictionary>(*entry)?;
         let name = field::<CFString>(&display, "Display Identifier")?;
@@ -151,7 +158,7 @@ fn desktop_ids(displays: &CFArray, uuid: &CFString) -> Result<Vec<SpaceId>> {
         if &name != uuid && !(displays.len() == 1 && name == "Main") {
             continue;
         }
-        let mut ids = Vec::new();
+        let mut ids = Vec::<Desktop>::new();
         for entry in &field::<CFArray>(&display, "Spaces")? {
             let space = value::<CFDictionary>(*entry)?;
             // Only regular user desktops, never full-screen apps or system Spaces.
@@ -167,8 +174,16 @@ fn desktop_ids(displays: &CFArray, uuid: &CFString) -> Result<Vec<SpaceId>> {
                 .filter(|id| *id > 0)
                 .context("invalid desktop Space ID")?;
             let id = SpaceId(id as u64);
-            ensure!(!ids.contains(&id), "duplicate desktop Space ID");
-            ids.push(id);
+            ensure!(
+                ids.iter().all(|desktop| desktop.id != id),
+                "duplicate desktop Space ID"
+            );
+            ids.push(Desktop {
+                id,
+                uuid: field::<CFString>(&space, "uuid")
+                    .ok()
+                    .map(|s| s.to_string()),
+            });
         }
         ensure!(!ids.is_empty(), "no desktop Spaces on selected display");
         return Ok(ids);
@@ -185,8 +200,23 @@ mod tests {
             .iter()
             .map(|&(id, kind)| {
                 CFDictionary::from_CFType_pairs(&[
-                    (CFString::from("ManagedSpaceID"), CFNumber::from(id)),
-                    (CFString::from("type"), CFNumber::from(kind)),
+                    (
+                        CFString::from("ManagedSpaceID"),
+                        CFNumber::from(id).into_CFType(),
+                    ),
+                    (CFString::from("type"), CFNumber::from(kind).into_CFType()),
+                    (
+                        CFString::from("uuid"),
+                        CFString::from(
+                            if id == 8 {
+                                String::new()
+                            } else {
+                                format!("uuid-{id}")
+                            }
+                            .as_str(),
+                        )
+                        .into_CFType(),
+                    ),
                 ])
             })
             .collect();
@@ -211,18 +241,24 @@ mod tests {
         ])
         .into_untyped();
         assert_eq!(
-            desktop_ids(&displays, &"external".into()).unwrap(),
-            [SpaceId(27), SpaceId(5)]
+            desktops_for_display(&displays, &"external".into()).unwrap(),
+            [27, 5].map(|id| Desktop {
+                id: SpaceId(id),
+                uuid: Some(format!("uuid-{id}"))
+            })
         );
-        assert!(desktop_ids(&displays, &"disconnected".into()).is_err());
+        assert!(desktops_for_display(&displays, &"disconnected".into()).is_err());
     }
 
     #[test]
     fn shared_desktops_work_without_a_display_uuid_match() {
         let displays = CFArray::from_CFTypes(&[display("Main", &[(8, 0)])]).into_untyped();
         assert_eq!(
-            desktop_ids(&displays, &"external".into()).unwrap(),
-            [SpaceId(8)]
+            desktops_for_display(&displays, &"external".into()).unwrap(),
+            [Desktop {
+                id: SpaceId(8),
+                uuid: Some(String::new())
+            }]
         );
     }
 
@@ -230,10 +266,10 @@ mod tests {
     fn unusable_space_lists_trigger_fallback() {
         for spaces in [vec![], vec![(3, 4)], vec![(0, 0)], vec![(7, 0), (7, 0)]] {
             let displays = CFArray::from_CFTypes(&[display("internal", &spaces)]).into_untyped();
-            assert!(desktop_ids(&displays, &"internal".into()).is_err());
+            assert!(desktops_for_display(&displays, &"internal".into()).is_err());
         }
         let malformed = CFArray::from_CFTypes(&[CFString::from("invalid")]).into_untyped();
-        assert!(desktop_ids(&malformed, &"internal".into()).is_err());
+        assert!(desktops_for_display(&malformed, &"internal".into()).is_err());
     }
 
     #[test]
