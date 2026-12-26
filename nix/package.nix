@@ -3,6 +3,7 @@
   stdenv,
   rustPlatform,
   callPackage,
+  swift,
   pkg-config,
   makeWrapper,
   ffmpeg,
@@ -26,7 +27,8 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     pkg-config
     makeWrapper
-  ];
+  ]
+  ++ lib.optionals stdenv.hostPlatform.isDarwin [ swift ];
   nativeCheckInputs = [ ffmpeg ];
   postFixup = ''
     wrapProgram $out/bin/rxwpe \

@@ -77,11 +77,11 @@ impl Output {
         Ok(Self::Preview(Target::new(window, options.scale, None)?))
     }
 
-    fn primary(&self) -> &Target {
+    fn presenter(&self) -> &Presenter<'_> {
         match self {
-            Self::Preview(target) => target,
+            Self::Preview(target) => &target.presenter,
             #[cfg(target_os = "macos")]
-            Self::Desktop(display) => display.primary(),
+            Self::Desktop(display) => display.presenter(),
         }
     }
 
@@ -151,6 +151,28 @@ where
         self.next_frame = Instant::now();
     }
 
+    fn draw(&mut self) -> Result<()> {
+        let Some(output) = &mut self.output else {
+            return Ok(());
+        };
+        let presenter = output.presenter();
+        let request = FrameRequest {
+            elapsed: self.start.elapsed().as_secs_f64(),
+            size: presenter.size(),
+            visible: self.visible,
+        };
+        if let Some(frame) = (self.render)(&presenter.gpu, request)? {
+            output.present(&frame)?;
+        }
+        if self.visible {
+            self.next_frame =
+                Instant::now() + Duration::from_secs_f64(1. / self.options.fps as f64);
+        } else {
+            self.hidden_delivered = true;
+        }
+        Ok(())
+    }
+
     fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         self.output = Some(Output::new(event_loop, &self.options)?);
         self.start = Instant::now();
@@ -203,37 +225,11 @@ where
             }
             WindowEvent::Occluded(occluded) => self.occlusion_changed(occluded),
             WindowEvent::RedrawRequested => {
-                let Some(output) = &mut self.output else {
-                    return;
-                };
-                // Only one window drives playback, even during a Space transition.
-                if id != output.primary().window.id() {
-                    return;
-                }
-                let presenter = &output.primary().presenter;
-                let request = FrameRequest {
-                    elapsed: self.start.elapsed().as_secs_f64(),
-                    size: presenter.size(),
-                    visible: self.visible,
-                };
-                let frame = match (self.render)(&presenter.gpu, request) {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        self.fail(event_loop, error);
-                        return;
-                    }
-                };
-                if let Some(frame) = frame
-                    && let Err(error) = output.present(&frame)
+                if let Some(Output::Preview(target)) = &self.output
+                    && target.window.id() == id
+                    && let Err(error) = self.draw()
                 {
                     self.fail(event_loop, error);
-                    return;
-                }
-                if self.visible {
-                    self.next_frame =
-                        Instant::now() + Duration::from_secs_f64(1. / self.options.fps as f64);
-                } else {
-                    self.hidden_delivered = true;
                 }
             }
             _ => {}
@@ -262,7 +258,17 @@ where
         let due = self.visible && Instant::now() >= self.next_frame;
         let needs_hidden_frame = !self.visible && !self.hidden_delivered;
         if let Some(output) = self.output.as_ref().filter(|_| due || needs_hidden_frame) {
-            output.primary().window.request_redraw();
+            match output {
+                Output::Preview(target) => target.window.request_redraw(),
+                // A desktop may have no NSWindow to deliver redraw events.
+                #[cfg(target_os = "macos")]
+                Output::Desktop(_) => {
+                    if let Err(error) = self.draw() {
+                        self.fail(event_loop, error);
+                        return;
+                    }
+                }
+            }
         }
         // A covered preview only needs one redraw to deliver the pause.
         let control = if self.visible {

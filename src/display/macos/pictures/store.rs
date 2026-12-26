@@ -1,5 +1,6 @@
 //! HIServices cannot round-trip a native or linked wallpaper. Preserve the
 //! original store before the first write and undo only our own selections.
+use super::extension;
 use anyhow::{Context, Result, bail, ensure};
 use core_foundation::url::CFURL;
 use image::{ImageFormat, RgbaImage};
@@ -107,6 +108,24 @@ impl Store {
         bail!("WallpaperAgent did not persist the desktop picture")
     }
 
+    pub(super) fn activate(&self, poster: &Path) -> Result<()> {
+        let current = fs::read(&self.index)?;
+        let url = file_url(poster)?;
+        let mut root = parse_store(&current)?;
+        ensure!(promote(&mut root, &url), "no owned pictures to activate");
+        let mut file = NamedTempFile::new_in(self.index.parent().unwrap())?;
+        file.as_file()
+            .set_permissions(fs::metadata(&self.index)?.permissions())?;
+        Value::Dictionary(root).to_writer_binary(&mut file)?;
+        file.as_file().sync_all()?;
+        ensure!(
+            fs::read(&self.index)? == current,
+            "wallpaper changed during activation"
+        );
+        file.persist(&self.index)?;
+        reload_agent()
+    }
+
     fn restore(&self, session: &Path, reload: fn() -> Result<()>) -> Result<()> {
         let original = fs::read(session.join("original.plist"))?;
         let url = file_url(&session.join("poster.png"))?;
@@ -132,6 +151,7 @@ impl Store {
             }
             let verified = fs::read(&self.index)?;
             if !references(&parse_store(&verified)?, &url) {
+                extension::remove(session)?;
                 let poster = session.join("poster.png");
                 if poster.try_exists()? {
                     fs::remove_file(poster)?;
@@ -219,26 +239,22 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.as_dictionary()?.get(key)
 }
 
-fn owns_desktop(node: &Dictionary, url: &str) -> bool {
-    let Some(choices) = node
-        .get("Desktop")
-        .and_then(|d| field(d, "Content"))
-        .and_then(|c| field(c, "Choices"))
-        .and_then(Value::as_array)
-    else {
+fn owns_choice(content: &Dictionary, url: &str) -> bool {
+    let Some(choices) = content.get("Choices").and_then(Value::as_array) else {
         return false;
     };
     let [choice] = choices.as_slice() else {
         return false;
     };
-    if field(choice, "Provider").and_then(Value::as_string)
-        != Some("com.apple.wallpaper.choice.image")
-    {
-        return false;
-    }
+    let provider = field(choice, "Provider").and_then(Value::as_string);
     let Some(data) = field(choice, "Configuration").and_then(Value::as_data) else {
         return false;
     };
+    match provider {
+        Some(extension::PROVIDER) => return data == url.as_bytes(),
+        Some("com.apple.wallpaper.choice.image") => {}
+        _ => return false,
+    }
     let Ok(config) = Value::from_reader(Cursor::new(data)) else {
         return false;
     };
@@ -246,6 +262,34 @@ fn owns_desktop(node: &Dictionary, url: &str) -> bool {
         .and_then(|v| field(v, "relative"))
         .and_then(Value::as_string)
         == Some(url)
+}
+
+// HIServices has materialized the target display and Spaces for us. Replace
+// only this session's poster, retaining the per-display and idle selections.
+fn promote(node: &mut Dictionary, url: &str) -> bool {
+    if let Some(content) = node
+        .get_mut("Desktop")
+        .and_then(Value::as_dictionary_mut)
+        .and_then(|desktop| desktop.get_mut("Content"))
+        .and_then(Value::as_dictionary_mut)
+        && owns_choice(content, url)
+    {
+        let choice = Dictionary::from_iter([
+            ("Provider", Value::from(extension::PROVIDER)),
+            ("Configuration", Value::Data(url.as_bytes().to_vec())),
+            ("Files", Value::Array(Vec::new())),
+        ]);
+        content.insert("Choices".into(), Value::Array(vec![choice.into()]));
+        return true;
+    }
+    if node.contains_key("Type") {
+        return false;
+    }
+    let mut changed = false;
+    for child in node.values_mut().filter_map(Value::as_dictionary_mut) {
+        changed |= promote(child, url);
+    }
+    changed
 }
 
 fn idle(node: &Dictionary) -> Option<&Value> {
@@ -262,7 +306,12 @@ fn undo(
     inherited: Option<&Value>,
     url: &str,
 ) -> bool {
-    if owns_desktop(node, url) {
+    if node
+        .get("Desktop")
+        .and_then(|desktop| field(desktop, "Content"))
+        .and_then(Value::as_dictionary)
+        .is_some_and(|content| owns_choice(content, url))
+    {
         let previous = old.and_then(idle).or(inherited);
         if idle(node) == previous || !node.contains_key("Idle") {
             *node = old.cloned().unwrap_or_default();
@@ -417,6 +466,50 @@ mod tests {
         let url = "file:///Application%20Support/test/poster.png";
         let current = applied(url, desktop(url, native()));
         assert_eq!(restore_bytes(&original(), &current, url)?, Some(original()));
+        Ok(())
+    }
+
+    #[test]
+    fn native_activation_and_crash_recovery_respect_session_ownership() -> Result<()> {
+        let (_dir, store) = setup()?;
+        let folder = store.state.join("session-native");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("original.plist"), original())?;
+        let url = file_url(&folder.join("poster.png"))?;
+        let mut root = parse_store(&applied(&url, desktop(&url, native())))?;
+        assert!(promote(&mut root, &url));
+        let current = binary(&Value::Dictionary(root));
+        assert_eq!(
+            restore_bytes(&original(), &current, "file:///session-other/poster.png")?,
+            None
+        );
+        fs::write(&store.index, current)?;
+        store.recover(|| Ok(()))?;
+        assert_eq!(fs::read(&store.index)?, original());
+        assert!(!folder.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn native_activation_preserves_an_unrelated_space_and_new_idle_choice() -> Result<()> {
+        let url = "file:///session-owner/poster.png";
+        let user = desktop("file:///user.png", native());
+        let mut root = parse_store(&applied(url, user.clone()))?;
+        assert!(promote(&mut root, url));
+        let default = root
+            .get_mut("SystemDefault")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap();
+        let saver = selection("another.provider", "");
+        default.insert("Idle".into(), saver.clone());
+        let current = binary(&Value::Dictionary(root));
+        let restored = parse_store(&restore_bytes(&original(), &current, url)?.unwrap())?;
+        assert_eq!(field(&restored["SystemDefault"], "Idle"), Some(&saver));
+        assert_eq!(
+            field(field(&restored["Spaces"], "other").unwrap(), "Default"),
+            Some(&user)
+        );
         Ok(())
     }
 

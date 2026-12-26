@@ -1,6 +1,6 @@
-//! WindowServer can hide every app window during a Space transition. Give
-//! WallpaperAgent the same composition as the live windows, once per Space.
+//! Manage WallpaperAgent ownership and rollback off the AppKit thread.
 mod api;
+mod extension;
 mod store;
 
 use super::spaces::Desktop;
@@ -41,9 +41,16 @@ impl Pictures {
         Ok(())
     }
 
+    pub(super) fn failed(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|(_, job)| job.is_finished())
+    }
+
     pub(super) fn start(
         &mut self,
         display: u32,
+        context: Option<u32>,
         presenter: &Presenter<'_>,
         frame: &Frame,
     ) -> Result<()> {
@@ -69,7 +76,7 @@ impl Pictures {
             .name("desktop-picture".into())
             .spawn(move || {
                 if let Err(error) =
-                    objc2::rc::autoreleasepool(|_| synchronize(display, image, receiver))
+                    objc2::rc::autoreleasepool(|_| synchronize(display, context, image, receiver))
                 {
                     eprintln!("Cannot synchronize macOS desktop pictures: {error:#}");
                 }
@@ -90,7 +97,12 @@ impl Drop for Pictures {
     }
 }
 
-fn synchronize(display: u32, image: RgbaImage, updates: mpsc::Receiver<Vec<String>>) -> Result<()> {
+fn synchronize(
+    display: u32,
+    context: Option<u32>,
+    image: RgbaImage,
+    updates: mpsc::Receiver<Vec<String>>,
+) -> Result<()> {
     let support = std::env::home_dir()
         .context("missing home directory")?
         .join("Library/Application Support");
@@ -99,6 +111,9 @@ fn synchronize(display: u32, image: RgbaImage, updates: mpsc::Receiver<Vec<Strin
     let api = api::DesktopPictures::load(display)?;
     let mut seen = HashSet::new();
     store.with_poster(image, store::reload_agent, |poster| {
+        let extension = context
+            .map(|id| extension::Extension::start(poster, id))
+            .transpose()?;
         for desktops in updates {
             // Never reassert a picture the user changed while rxwpe was running.
             let added: Vec<_> = desktops
@@ -108,6 +123,10 @@ fn synchronize(display: u32, image: RgbaImage, updates: mpsc::Receiver<Vec<Strin
             if !added.is_empty() {
                 objc2::rc::autoreleasepool(|_| api.apply(&added, poster))?;
                 store.wait_for_poster(poster)?;
+                if let Some(extension) = &extension {
+                    store.activate(poster)?;
+                    extension.wait()?;
+                }
             }
         }
         Ok(())

@@ -1,13 +1,15 @@
-//! AppKit desktop windows. All calls run on winit's main event-loop thread.
+//! Native wallpaper presentation with an AppKit window fallback.
 
+mod native;
 mod pictures;
 mod spaces;
 
 use self::{
+    native::Native,
     pictures::Pictures,
     spaces::{Desktop, SpaceId, Spaces},
 };
-use super::{FrameRequest, OutputOptions, window::Target};
+use super::{FrameRequest, OutputOptions, Presenter, window::Target};
 use crate::render::{Frame, Gpu};
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
@@ -145,7 +147,8 @@ fn window_number(window: &NSWindow) -> Result<i32> {
 
 pub(super) struct DesktopDisplay {
     monitor_id: u32,
-    frame: [f64; 4],
+    frame: [f64; 5],
+    native: Option<Box<Native>>,
     next_check: Instant,
     spaces: Option<Spaces>,
     pictures: Option<Pictures>,
@@ -177,7 +180,9 @@ impl DesktopDisplay {
                 frame.origin.y,
                 frame.size.width,
                 frame.size.height,
+                screen.backingScaleFactor(),
             ],
+            native: None,
             next_check: Instant::now() + Duration::from_secs(1),
             spaces: match Spaces::load(monitor_id) {
                 Ok(spaces) => Some(spaces),
@@ -188,7 +193,19 @@ impl DesktopDisplay {
             },
             windows: Vec::new(),
         };
-        display.sync_windows(event_loop, options, &screen)?;
+        if display.spaces.is_some()
+            && display.pictures.is_some()
+            && objc2_foundation::NSProcessInfo::processInfo()
+                .operatingSystemVersion()
+                .majorVersion
+                >= 26
+        {
+            match Native::new(frame, screen.backingScaleFactor(), options.scale) {
+                Ok(native) => display.native = Some(Box::new(native)),
+                Err(error) => eprintln!("Using wallpaper windows: {error:#}"),
+            }
+        }
+        display.sync(event_loop, options, &screen)?;
         Ok(display)
     }
 
@@ -200,10 +217,11 @@ impl DesktopDisplay {
         self.stopping.load(Ordering::Relaxed)
     }
 
-    // Always populated after successful initialization. Keep a single redraw
-    // source even if the active Space changes or macOS reorders desktops.
-    pub(super) fn primary(&self) -> &Target {
-        &self.windows[0].target
+    pub(super) fn presenter(&self) -> &Presenter<'_> {
+        match &self.native {
+            Some(native) => &native.presenter,
+            None => &self.windows[0].target.presenter,
+        }
     }
 
     pub(super) fn resize(&mut self, id: WindowId, size: PhysicalSize<u32>) {
@@ -214,6 +232,18 @@ impl DesktopDisplay {
     }
 
     pub(super) fn present(&mut self, frame: &Frame) -> Result<()> {
+        if let Some(native) = &mut self.native {
+            if native.presenter.present(frame)?
+                && let Some(pictures) = &mut self.pictures
+                && let Err(error) =
+                    pictures.start(self.monitor_id, Some(native.id), &native.presenter, frame)
+            {
+                eprintln!("Cannot start native wallpaper: {error:#}");
+                self.pictures = None;
+                self.next_check = Instant::now();
+            }
+            return Ok(());
+        }
         for window in &mut self.windows {
             // Seed every Space before the first switch. Update both sides of
             // a transition when visible, and the active desktop even if covered.
@@ -232,8 +262,12 @@ impl DesktopDisplay {
         }
         if self.windows[0].primed
             && let Some(pictures) = &mut self.pictures
-            && let Err(error) =
-                pictures.start(self.monitor_id, &self.windows[0].target.presenter, frame)
+            && let Err(error) = pictures.start(
+                self.monitor_id,
+                None,
+                &self.windows[0].target.presenter,
+                frame,
+            )
         {
             eprintln!("Cannot prepare desktop picture: {error:#}");
             self.pictures = None;
@@ -261,25 +295,48 @@ impl DesktopDisplay {
             frame.origin.y,
             frame.size.width,
             frame.size.height,
+            screen.backingScaleFactor(),
         ];
         if self.frame != coordinates {
+            if let Some(native) = &mut self.native {
+                native.resize(frame, screen.backingScaleFactor());
+            }
             for window in &mut self.windows {
                 window.native.setFrame_display(frame, false);
                 window.primed = false;
             }
             self.frame = coordinates;
         }
-        self.sync_windows(event_loop, options, &screen)
+        self.sync(event_loop, options, &screen)
     }
 
-    fn sync_windows(
+    fn sync(
         &mut self,
         event_loop: &ActiveEventLoop,
         options: &OutputOptions,
         screen: &NSScreen,
     ) -> Result<()> {
+        if self.native.is_some() {
+            if let (Some(spaces), Some(pictures)) = (&self.spaces, &mut self.pictures)
+                && !pictures.failed()
+            {
+                match spaces
+                    .desktops()
+                    .and_then(|desktops| pictures.update(&desktops))
+                {
+                    Ok(()) => return Ok(()),
+                    Err(error) => eprintln!("Cannot update native wallpaper: {error:#}"),
+                }
+            }
+            // Keep the player's device and all uploaded textures alive while
+            // switching to desktop windows. Retry the static poster only once.
+            eprintln!("Falling back to wallpaper windows");
+            self.pictures = Some(Pictures::default());
+        }
+        let native = self.native.take();
+        let gpu = native.as_ref().map(|n| &n.presenter.gpu);
         if let Some(spaces) = &self.spaces {
-            match sync_spaces(spaces, &mut self.windows, event_loop, options, screen) {
+            match sync_spaces(spaces, &mut self.windows, event_loop, options, screen, gpu) {
                 Ok(desktops) => {
                     if let Some(pictures) = &mut self.pictures
                         && let Err(error) = pictures.update(&desktops)
@@ -297,7 +354,11 @@ impl DesktopDisplay {
         }
         self.pictures = None;
         if self.windows.first().is_none_or(|w| w.space.is_some()) {
-            let shared = self.windows.first().map(|w| &w.target.presenter.gpu);
+            let shared = self
+                .windows
+                .first()
+                .map(|w| &w.target.presenter.gpu)
+                .or(gpu);
             let fallback = DesktopWindow::new(event_loop, options, screen, None, shared)?;
             self.windows = vec![fallback];
         }
@@ -311,6 +372,7 @@ fn sync_spaces(
     event_loop: &ActiveEventLoop,
     options: &OutputOptions,
     screen: &NSScreen,
+    gpu: Option<&Arc<Gpu>>,
 ) -> Result<Vec<Desktop>> {
     let desktops = spaces.desktops()?;
     // Add replacements before retiring old windows so even a complete change
@@ -319,7 +381,7 @@ fn sync_spaces(
         if let Some(window) = windows.iter().find(|w| w.space == Some(id)) {
             spaces.verify(window_number(&window.native)?, id)?;
         } else {
-            let shared = windows.first().map(|w| &w.target.presenter.gpu);
+            let shared = windows.first().map(|w| &w.target.presenter.gpu).or(gpu);
             windows.push(DesktopWindow::new(
                 event_loop,
                 options,
