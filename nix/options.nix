@@ -69,6 +69,11 @@ let
       default = false;
       description = "Render supported parts when the wallpaper has unsupported behavior.";
     };
+    audio = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Play the wallpaper's sound. Disabling starts no sound player at all.";
+    };
     properties = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };

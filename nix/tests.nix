@@ -60,6 +60,7 @@ let
       steamLibraries = [ "/first library" "/second library" ];
       size = "1920x1080";
       allowPartial = true;
+      audio = false;
       properties = {
         opacity = "0.5";
         text = "a \"quote\" \\ $HOME %n";
@@ -80,6 +81,7 @@ let
     "--steam-library" "/second library"
     "--size" "1920x1080"
     "--allow-partial"
+    "--no-audio"
     "--property" "opacity=0.5"
     "--property" "text=a \"quote\" \\ $HOME %n"
     "--window"
@@ -113,7 +115,7 @@ let
     };
     testSystemdEscaping = {
       expr = configuredLinux.systemd.user.services.rxwpe.Service.ExecStart;
-      expected = ''"${executable}" "/wallpapers/a space/\"quote\"/$$HOME/100%%" "--fps" "60" "--scale" "fit" "--display" "DP-1" "--assets" "/shared assets" "--steam-library" "/first library" "--steam-library" "/second library" "--size" "1920x1080" "--allow-partial" "--property" "opacity=0.5" "--property" "text=a \"quote\" \\ $$HOME %%n" "--window"'';
+      expected = ''"${executable}" "/wallpapers/a space/\"quote\"/$$HOME/100%%" "--fps" "60" "--scale" "fit" "--display" "DP-1" "--assets" "/shared assets" "--steam-library" "/first library" "--steam-library" "/second library" "--size" "1920x1080" "--allow-partial" "--no-audio" "--property" "opacity=0.5" "--property" "text=a \"quote\" \\ $$HOME %%n" "--window"'';
     };
     testCustomSessionTarget = {
       expr = with configuredLinux.systemd.user.services.rxwpe; [ Unit.After Unit.PartOf Install.WantedBy ];

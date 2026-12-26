@@ -53,22 +53,26 @@ pub(crate) struct Player {
 
 impl Player {
     /// `max_fps` is the rate the host presents at, which caps video decoding.
+    /// `audio` plays scene sounds; video wallpapers have no audio support yet.
     pub(crate) fn open(
         project: &Project,
         gpu: &Gpu,
         allow_partial: bool,
         max_fps: f64,
+        audio: bool,
     ) -> Result<Self> {
         let kind = match project.metadata.kind {
             WallpaperType::Scene => {
-                let player = ScenePlayer::open(project, gpu, allow_partial, max_fps)?;
+                let player = ScenePlayer::open(project, gpu, allow_partial, max_fps, audio)?;
                 for warning in player.warnings() {
                     eprintln!("warning: {warning}");
                 }
                 Kind::Scene(player)
             }
             WallpaperType::Video => {
-                eprintln!("Video audio is not implemented yet; playback is muted.");
+                if audio {
+                    eprintln!("Video audio is not implemented yet; playback is muted.");
+                }
                 Kind::Video(VideoPlayer::open(project.entry_path()?, max_fps)?)
             }
             WallpaperType::Web => bail!(
