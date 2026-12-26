@@ -32,6 +32,7 @@ wallpaper:
   wallpaper.size
 ]
 ++ lib.optionals wallpaper.allowPartial [ "--allow-partial" ]
+++ lib.optionals (!wallpaper.audio) [ "--no-audio" ]
 ++ lib.concatLists (
   lib.mapAttrsToList (name: value: [
     "--property"

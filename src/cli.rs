@@ -38,6 +38,9 @@ struct Args {
     /// Preview supported scene layers while omitting unsupported behavior.
     #[arg(long)]
     allow_partial: bool,
+    /// Do not play the wallpaper's sound.
+    #[arg(long)]
+    no_audio: bool,
 }
 
 impl Args {
@@ -80,7 +83,13 @@ fn run_with_args(args: Args, output: &mut impl Write) -> Result<()> {
     };
     crate::display::run(options, move |gpu, request| {
         if player.is_none() {
-            player = Some(Player::open(&project, gpu, args.allow_partial, decode_fps)?);
+            player = Some(Player::open(
+                &project,
+                gpu,
+                args.allow_partial,
+                decode_fps,
+                !args.no_audio,
+            )?);
         }
         let player = player.as_mut().context("player was not initialized")?;
         let elapsed = Duration::from_secs_f64(request.elapsed);
@@ -305,6 +314,14 @@ mod tests {
         }
         assert!(Args::try_parse_from(["rxwpe", "wallpaper", "--scale", "invalid"]).is_err());
         assert!(Args::try_parse_from(["rxwpe", "wallpaper", "--output", "wayland"]).is_err());
+    }
+
+    #[test]
+    fn audio_plays_by_default_and_no_audio_disables_it() {
+        let args = Args::try_parse_from(["rxwpe", "wallpaper"]).unwrap();
+        assert!(!args.no_audio);
+        let args = Args::try_parse_from(["rxwpe", "wallpaper", "--no-audio"]).unwrap();
+        assert!(args.no_audio);
     }
 
     #[test]

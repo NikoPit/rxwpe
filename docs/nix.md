@@ -39,6 +39,7 @@ Configure one wallpaper through `services.rxwpe.settings`. `wallpaper` is requir
 | `scale` | `null` | `"fit"`, `"fill"`, or `"stretch"`. When unset, the CLI default is `"fill"`. |
 | `size` | `null` | An initial window size such as `"1280x720"`. When unset, the CLI default is `"1280x720"`. |
 | `allowPartial` | `false` | Render supported parts while omitting unsupported scene behavior. |
+| `audio` | `true` | Play the wallpaper's sound. Set to `false` to start no sound player at all. |
 | `properties` | `{ }` | Wallpaper property overrides. Values are strings containing JSON or plain text. |
 | `extraArgs` | `[ ]` | Additional CLI arguments as a list of strings. |
 

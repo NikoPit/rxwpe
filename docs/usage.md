@@ -112,6 +112,14 @@ rxwpe /path/to/wallpaper --scale fit --fps 60
 
 `fit` keeps the entire image visible and may leave borders. `fill` fills the display and may crop the image. `stretch` fills the display without keeping the image's aspect ratio.
 
+Scene wallpapers play their sounds by default. To keep a wallpaper silent and start no sound player:
+
+```sh
+rxwpe /path/to/wallpaper --no-audio
+```
+
+A sound player whose volume is muted still decodes its stream, so `--no-audio` also avoids that work.
+
 To inspect all of the properties in a wallpaper, use its directory or numeric Workshop ID:
 
 ```sh

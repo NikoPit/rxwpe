@@ -41,12 +41,14 @@ fn upload_frame(gpu: &Gpu, decoded: &DecodedFrame, color: YuvColor) -> Result<Ar
 }
 
 impl ScenePlayer {
-    /// `max_fps` caps video decoding at the rate the host presents at.
+    /// `max_fps` caps video decoding at the rate the host presents at. `audio`
+    /// plays the scene's sounds; when false, no player process is started.
     pub(crate) fn open(
         project: &Project,
         gpu: &Gpu,
         allow_partial: bool,
         max_fps: f64,
+        audio: bool,
     ) -> Result<Self> {
         let document = SceneDocument::load(project)?;
         ensure!(
@@ -168,17 +170,19 @@ impl ScenePlayer {
                 decoded.frames,
             ));
         }
-        let mut audio = Vec::new();
-        for sound in &document.sounds {
-            if sound.startsilent {
-                continue;
-            }
-            for path in &sound.paths {
-                audio.push(AudioPlayback::open(
-                    &project.assets.read(path)?,
-                    sound.looped,
-                    sound.volume,
-                )?);
+        let mut audio_players = Vec::new();
+        if audio {
+            for sound in &document.sounds {
+                if sound.startsilent {
+                    continue;
+                }
+                for path in &sound.paths {
+                    audio_players.push(AudioPlayback::open(
+                        &project.assets.read(path)?,
+                        sound.looped,
+                        sound.volume,
+                    )?);
+                }
             }
         }
         Ok(Self {
@@ -188,7 +192,7 @@ impl ScenePlayer {
             videos,
             particles,
             image_orders,
-            _audio: audio,
+            _audio: audio_players,
         })
     }
 
