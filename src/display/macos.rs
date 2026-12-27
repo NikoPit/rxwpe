@@ -45,6 +45,7 @@ const DESKTOP_WINDOW_LEVEL_KEY: u32 = 2;
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGWindowLevelForKey(key: u32) -> i32;
+    fn CGDisplayIsOnline(display: u32) -> libc::boolean_t;
 }
 
 pub(super) fn configure_event_loop(builder: &mut EventLoopBuilder<()>) {
@@ -61,14 +62,20 @@ pub(super) fn create_output(
     DesktopDisplay::new(event_loop, options).map(Output::Desktop)
 }
 
-fn screen_for(monitor: &MonitorHandle) -> Result<Retained<NSScreen>> {
-    let screen_ptr = monitor
-        .ns_screen()
-        .context("selected display has no NSScreen")?;
+fn screen_for(monitor: &MonitorHandle) -> Option<Retained<NSScreen>> {
+    let screen_ptr = monitor.ns_screen()?;
     // SAFETY: winit supplies this NSScreen pointer on the main thread. Retain it
     // while reading the frame so a display notification cannot invalidate it.
     unsafe { Retained::<NSScreen>::retain(screen_ptr.cast()) }
-        .context("selected display has no NSScreen")
+}
+
+// winit lists only active displays. A sleeping display can still be online,
+// and AppKit may take a moment to restore its NSScreen after wake.
+fn inactive_display_retry(online: bool, next_check: Instant) -> Result<Instant> {
+    if !online {
+        bail!("macOS wallpaper display was disconnected");
+    }
+    Ok(next_check)
 }
 
 struct DesktopWindow {
@@ -163,7 +170,7 @@ impl DesktopDisplay {
     fn new(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Self> {
         let monitor = select_monitor(event_loop, options.display.as_deref())?;
         let monitor_id = monitor.native_id();
-        let screen = screen_for(&monitor)?;
+        let screen = screen_for(&monitor).context("selected display has no NSScreen")?;
         let frame = screen.frame();
         let stopping = Arc::new(AtomicBool::new(false));
         let flag = stopping.clone();
@@ -278,20 +285,26 @@ impl DesktopDisplay {
         Ok(())
     }
 
+    /// Returns a retry deadline when the display is connected but cannot draw.
     pub(super) fn refresh(
         &mut self,
         event_loop: &ActiveEventLoop,
         options: &OutputOptions,
-    ) -> Result<()> {
+    ) -> Result<Option<Instant>> {
         if Instant::now() < self.next_check {
-            return Ok(());
+            return Ok(None);
         }
         self.next_check = Instant::now() + Duration::from_secs(1);
-        let monitor = event_loop
+        let screen = event_loop
             .available_monitors()
             .find(|monitor| monitor.native_id() == self.monitor_id)
-            .context("macOS wallpaper display was disconnected")?;
-        let screen = screen_for(&monitor)?;
+            .as_ref()
+            .and_then(screen_for);
+        let Some(screen) = screen else {
+            // SAFETY: CoreGraphics accepts the previously selected display ID.
+            let online = unsafe { CGDisplayIsOnline(self.monitor_id) } != 0;
+            return inactive_display_retry(online, self.next_check).map(Some);
+        };
         let frame = screen.frame();
         let coordinates = [
             frame.origin.x,
@@ -310,7 +323,8 @@ impl DesktopDisplay {
             }
             self.frame = coordinates;
         }
-        self.sync(event_loop, options, &screen)
+        self.sync(event_loop, options, &screen)?;
+        Ok(None)
     }
 
     fn sync(
@@ -435,4 +449,17 @@ fn select_monitor(event_loop: &ActiveEventLoop, display: Option<&str>) -> Result
         .collect::<Vec<_>>()
         .join(", ");
     bail!("macOS display {display:?} not found; available displays: {available}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_display_retries_only_while_connected() -> Result<()> {
+        let next_check = Instant::now() + Duration::from_secs(1);
+        assert_eq!(inactive_display_retry(true, next_check)?, next_check);
+        assert!(inactive_display_retry(false, next_check).is_err());
+        Ok(())
+    }
 }

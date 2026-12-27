@@ -254,9 +254,13 @@ where
                 event_loop.exit();
                 return;
             }
-            if let Err(error) = display.refresh(event_loop, &self.options) {
-                self.fail(event_loop, error);
-                return;
+            match display.refresh(event_loop, &self.options) {
+                Ok(Some(retry)) => self.next_frame = retry,
+                Ok(None) => {}
+                Err(error) => {
+                    self.fail(event_loop, error);
+                    return;
+                }
             }
         }
         let due = self.visible && Instant::now() >= self.next_frame;

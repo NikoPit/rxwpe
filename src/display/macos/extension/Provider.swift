@@ -18,6 +18,8 @@ import os
   func settings(_ types: NSObject, reply: @escaping (Any?, NSError?) -> Void)
   @objc(selectedChoicesDidChangeFor:reply:)
   func selected(_ ids: NSObject, reply: @escaping (NSError?) -> Void)
+  @objc(handleNotificationWithNamed:reply:)
+  func handleNotification(_ name: NSString, reply: @escaping (NSError?) -> Void)
   @objc(isChoiceDownloadedWith:reply:)
   func downloaded(_ id: NSObject, reply: @escaping (NSNumber?, NSError?) -> Void)
 }
@@ -62,6 +64,7 @@ enum WallpaperKit {
     try allow(#selector(DesktopProvider.settings), 0, false, "WallpaperContentTypeSetXPC")
     try allow(#selector(DesktopProvider.settings), 0, true, "WallpaperSettingsViewModelsXPC")
     try allow(#selector(DesktopProvider.selected), 0, false, "WallpaperChoiceIDsXPC")
+    try allow(#selector(DesktopProvider.handleNotification), 0, false, "NSString")
     try allow(#selector(DesktopProvider.downloaded), 0, false, "WallpaperChoiceIDXPC")
     return interface
   }
@@ -161,6 +164,8 @@ final class Provider: NSObject, DesktopProvider {
   func invalidate(_ id: NSObject, reply: @escaping (NSError?) -> Void) { reply(nil) }
   func update(_ id: NSObject, request: NSObject, reply: @escaping (NSError?) -> Void) { reply(nil) }
   func selected(_ ids: NSObject, reply: @escaping (NSError?) -> Void) { reply(nil) }
+  // WallpaperAgent broadcasts time changes. The player owns the animation clock.
+  func handleNotification(_ name: NSString, reply: @escaping (NSError?) -> Void) { reply(nil) }
   func downloaded(_ id: NSObject, reply: @escaping (NSNumber?, NSError?) -> Void) {
     reply(true, nil)
   }

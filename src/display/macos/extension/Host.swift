@@ -16,6 +16,11 @@ struct Host {
       }
       _ = try WallpaperKit.interface()
       let provider = try Provider(bundle: bundle)
+      var replies: [NSError?] = []
+      provider.handleNotification("SignificantTimeChangeNotification") { replies.append($0) }
+      guard replies.count == 1, replies[0] == nil else {
+        throw WallpaperError.invalidPayload("notification reply")
+      }
       var valid = false
       provider.settings("desktop" as NSString) { settings, _ in valid = settings != nil }
       guard valid else { throw WallpaperError.invalidPayload("settings") }
