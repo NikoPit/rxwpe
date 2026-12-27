@@ -22,11 +22,15 @@ pub(crate) enum ScaleMode {
     Stretch,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OutputMode {
+    Preview((u32, u32)),
+    Desktop,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct OutputOptions {
-    pub(crate) window: bool,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
+    pub(crate) mode: OutputMode,
     pub(crate) fps: u32,
     pub(crate) title: String,
     pub(crate) scale: ScaleMode,
@@ -36,9 +40,7 @@ pub(crate) struct OutputOptions {
 impl Default for OutputOptions {
     fn default() -> Self {
         Self {
-            window: false,
-            width: 1280,
-            height: 720,
+            mode: OutputMode::Desktop,
             fps: 30,
             title: "rxwpe".into(),
             scale: ScaleMode::Fill,
@@ -63,31 +65,29 @@ pub(crate) fn run<F>(options: OutputOptions, render: F) -> Result<()>
 where
     F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
-    if options.width == 0 || options.height == 0 || options.fps == 0 {
+    if options.fps == 0 || matches!(options.mode, OutputMode::Preview((0, _) | (_, 0))) {
         bail!("output dimensions and frame rate must be greater than zero");
     }
-    if options.window {
-        return window::run(options, render);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::run(options, render)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let set = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
-        match linux_backend(
-            set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"),
-            set("DISPLAY"),
-        )? {
-            LinuxBackend::Wayland => wayland_runner::run(options, render),
-            LinuxBackend::X11 => window::run(options, render),
+    match options.mode {
+        OutputMode::Preview(_) => window::run(options, render),
+        #[cfg(target_os = "linux")]
+        OutputMode::Desktop => {
+            let set = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+            match linux_backend(
+                set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"),
+                set("DISPLAY"),
+            )? {
+                LinuxBackend::Wayland => wayland_runner::run(options, render),
+                LinuxBackend::X11 => window::run(options, render),
+            }
         }
+        #[cfg(target_os = "macos")]
+        OutputMode::Desktop => window::run(options, render),
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        OutputMode::Desktop => bail!(
+            "desktop playback requires Linux with Wayland or X11, or macOS; use --window for a preview"
+        ),
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    bail!(
-        "desktop playback requires Linux with Wayland or X11, or macOS; use --window for a preview"
-    )
 }
 
 #[cfg(any(target_os = "linux", test))]

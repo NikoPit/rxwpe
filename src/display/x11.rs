@@ -1,19 +1,26 @@
 //! An unmanaged desktop window on one XRandR output.
 
-use super::OutputOptions;
+use super::{
+    OutputOptions,
+    window::{Output, Target},
+};
 use anyhow::{Context, Result, bail};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use winit::{
-    event_loop::ActiveEventLoop,
-    platform::x11::{WindowAttributesExtX11, WindowType},
+    event_loop::{ActiveEventLoop, EventLoopBuilder},
+    platform::x11::{EventLoopBuilderExtX11, WindowAttributesExtX11, WindowType},
     window::Window,
 };
 use x11_dl::xlib::Xlib;
 
-pub(super) fn create_window(
+pub(super) fn configure_event_loop(builder: &mut EventLoopBuilder<()>) {
+    builder.with_x11();
+}
+
+pub(super) fn create_output(
     event_loop: &ActiveEventLoop,
     options: &OutputOptions,
-) -> Result<Window> {
+) -> Result<Output> {
     let monitor = match options.display.as_deref() {
         Some(name) => event_loop
             .available_monitors()
@@ -61,5 +68,5 @@ pub(super) fn create_window(
         (xlib.XLowerWindow)(display, handle.window);
         (xlib.XFlush)(display);
     }
-    Ok(window)
+    Ok(Output::Window(Target::new(window, options.scale, None)?))
 }

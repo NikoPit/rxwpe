@@ -1,6 +1,6 @@
 use std::{io::Write, path::PathBuf, time::Duration};
 
-use crate::display::{OutputOptions, ScaleMode};
+use crate::display::{OutputMode, OutputOptions, ScaleMode};
 use crate::playback::Player;
 use crate::project::Project;
 use anyhow::{Context, Result};
@@ -73,9 +73,11 @@ fn run_with_args(args: Args, output: &mut impl Write) -> Result<()> {
     let mut player = None;
     let decode_fps = args.fps as f64;
     let options = OutputOptions {
-        window: args.window,
-        width: args.size.0,
-        height: args.size.1,
+        mode: if args.window {
+            OutputMode::Preview(args.size)
+        } else {
+            OutputMode::Desktop
+        },
         fps: args.fps,
         title: format!("rxwpe: {}", project.metadata.title),
         scale: args.scale,
