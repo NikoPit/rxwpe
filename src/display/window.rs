@@ -1,4 +1,8 @@
-use super::{FrameRequest, OutputOptions, Presenter, ScaleMode};
+#[cfg(target_os = "macos")]
+use super::macos as desktop;
+#[cfg(target_os = "linux")]
+use super::x11 as desktop;
+use super::{FrameRequest, OutputMode, OutputOptions, Presenter, ScaleMode};
 use crate::render::{Frame, Gpu};
 use anyhow::{Context, Result};
 use std::{
@@ -14,14 +18,14 @@ use winit::{
     window::{Window, WindowId},
 };
 
-pub(crate) fn run<F>(options: OutputOptions, render: F) -> Result<()>
+pub(super) fn run<F>(options: OutputOptions, render: F) -> Result<()>
 where
     F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
 {
     let mut builder = EventLoop::builder();
-    #[cfg(target_os = "macos")]
-    if !options.window {
-        super::macos::configure_event_loop(&mut builder);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let OutputMode::Desktop = options.mode {
+        desktop::configure_event_loop(&mut builder);
     }
     let event_loop = builder.build().context("create window event loop")?;
     let mut app = App::new(options, render);
@@ -61,25 +65,35 @@ impl Target {
     }
 }
 
-enum Output {
-    Preview(Target),
+pub(super) enum Output {
+    Window(Target),
     #[cfg(target_os = "macos")]
-    Desktop(super::macos::DesktopDisplay),
+    Desktop(desktop::DesktopDisplay),
 }
 
 impl Output {
     fn new(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        if !options.window {
-            return super::macos::DesktopDisplay::new(event_loop, options).map(Self::Desktop);
+        match options.mode {
+            OutputMode::Preview((width, height)) => {
+                let window = event_loop
+                    .create_window(
+                        Window::default_attributes()
+                            .with_title(&options.title)
+                            .with_inner_size(PhysicalSize::new(width, height)),
+                    )
+                    .context("create preview window")?;
+                Ok(Self::Window(Target::new(window, options.scale, None)?))
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            OutputMode::Desktop => desktop::create_output(event_loop, options),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            OutputMode::Desktop => anyhow::bail!("desktop playback is unsupported"),
         }
-        let window = create_window(event_loop, options)?;
-        Ok(Self::Preview(Target::new(window, options.scale, None)?))
     }
 
     fn presenter(&self) -> &Presenter<'_> {
         match self {
-            Self::Preview(target) => &target.presenter,
+            Self::Window(target) => &target.presenter,
             #[cfg(target_os = "macos")]
             Self::Desktop(display) => display.presenter(),
         }
@@ -87,7 +101,7 @@ impl Output {
 
     fn resize(&mut self, id: WindowId, size: PhysicalSize<u32>) {
         match self {
-            Self::Preview(target) => {
+            Self::Window(target) => {
                 if target.window.id() == id {
                     target.presenter.resize(size.width, size.height);
                 }
@@ -99,7 +113,7 @@ impl Output {
 
     fn present(&mut self, frame: &Frame) -> Result<()> {
         match self {
-            Self::Preview(target) => target.presenter.present(frame).map(|_| ()),
+            Self::Window(target) => target.presenter.present(frame).map(|_| ()),
             #[cfg(target_os = "macos")]
             Self::Desktop(display) => display.present(frame),
         }
@@ -138,8 +152,8 @@ where
     }
 
     fn occlusion_changed(&mut self, occluded: bool) {
-        // Occluding one Space must not pause the shared desktop player.
-        if !self.options.window {
+        // Keep desktop playback running behind other windows.
+        if let OutputMode::Desktop = self.options.mode {
             return;
         }
         self.visible = !occluded;
@@ -185,16 +199,6 @@ where
     }
 }
 
-fn create_window(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Window> {
-    event_loop
-        .create_window(
-            Window::default_attributes()
-                .with_title(&options.title)
-                .with_inner_size(PhysicalSize::new(options.width, options.height)),
-        )
-        .context("create wallpaper window")
-}
-
 impl<F> ApplicationHandler for App<F>
 where
     F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
@@ -225,7 +229,7 @@ where
             }
             WindowEvent::Occluded(occluded) => self.occlusion_changed(occluded),
             WindowEvent::RedrawRequested => {
-                if let Some(Output::Preview(target)) = &self.output
+                if let Some(Output::Window(target)) = &self.output
                     && target.window.id() == id
                     && let Err(error) = self.draw()
                 {
@@ -259,7 +263,7 @@ where
         let needs_hidden_frame = !self.visible && !self.hidden_delivered;
         if let Some(output) = self.output.as_ref().filter(|_| due || needs_hidden_frame) {
             match output {
-                Output::Preview(target) => target.window.request_redraw(),
+                Output::Window(target) => target.window.request_redraw(),
                 // A desktop may have no NSWindow to deliver redraw events.
                 #[cfg(target_os = "macos")]
                 Output::Desktop(_) => {
@@ -299,11 +303,13 @@ mod tests {
 
     #[test]
     fn preview_pauses_when_covered_and_resumes_when_uncovered() {
-        let options = OutputOptions {
-            window: true,
-            ..Default::default()
-        };
-        let mut app = App::new(options, |_, _| unreachable!());
+        let mut app = App::new(
+            OutputOptions {
+                mode: OutputMode::Preview((1280, 720)),
+                ..Default::default()
+            },
+            |_, _| unreachable!(),
+        );
         for _ in 0..2 {
             app.occlusion_changed(true);
             assert!(!app.visible);

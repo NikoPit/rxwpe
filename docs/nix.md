@@ -34,7 +34,7 @@ Configure one wallpaper through `services.rxwpe.settings`. `wallpaper` is requir
 | `wallpaper` | Required | A wallpaper directory or an already-downloaded Workshop ID as a string. |
 | `assets` | `null` | The shared Wallpaper Engine assets directory. When unset, rxwpe searches Steam installations. |
 | `steamLibraries` | `[ ]` | Additional Steam library directories containing `steamapps`. |
-| `display` | `null` | A display name, or a zero-based index on macOS as a string. When unset, macOS uses the primary display and Wayland lets the compositor choose. |
+| `display` | `null` | A display name, or a zero-based index on macOS as a string. When unset, macOS and X11 use the primary display and Wayland lets the compositor choose. |
 | `fps` | `null` | An integer between 1 and 240. When unset, the CLI default is `30`. |
 | `scale` | `null` | `"fit"`, `"fill"`, or `"stretch"`. When unset, the CLI default is `"fill"`. |
 | `size` | `null` | An initial window size such as `"1280x720"`. When unset, the CLI default is `"1280x720"`. |
@@ -85,7 +85,7 @@ These options belong directly under `services.rxwpe`:
 | `package` | The package built by this module | Override the rxwpe package. |
 | `systemdTarget` | `config.wayland.systemd.target` | Choose the Linux session target that starts and stops the service, such as `"sway-session.target"`. |
 
-On Linux, the user service is named `rxwpe` and requires `WAYLAND_DISPLAY` in the systemd user environment. To check its status and logs:
+On Linux, the user service is named `rxwpe` and requires `WAYLAND_DISPLAY` for Wayland or `DISPLAY` for X11 in the systemd user environment. To check its status and logs:
 
 ```sh
 systemctl --user status rxwpe

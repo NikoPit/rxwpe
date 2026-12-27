@@ -29,7 +29,10 @@ in
         Description = "rxwpe wallpaper";
         After = [ cfg.systemdTarget ];
         PartOf = [ cfg.systemdTarget ];
-        ConditionEnvironment = "WAYLAND_DISPLAY";
+        ConditionEnvironment = [
+          "|WAYLAND_DISPLAY"
+          "|DISPLAY"
+        ];
       };
       Service = {
         ExecStart = escapeExecArgs args;

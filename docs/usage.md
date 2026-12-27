@@ -4,7 +4,9 @@
 rxwpe [OPTIONS] <WALLPAPER>
 ```
 
-Desktop playback supports macOS and Linux with a Wayland compositor that supports layer-shell.
+Desktop playback supports macOS and Linux with X11 or a Wayland compositor that supports layer-shell.
+
+On Linux, rxwpe uses Wayland when `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is set and otherwise uses X11 through `DISPLAY`. On X11 the wallpaper is a click-through window below other windows. A desktop manager that draws its own opaque desktop window may cover it. Restart rxwpe after changing the monitor layout.
 
 ## Choose a wallpaper
 
@@ -75,9 +77,9 @@ On macOS, the desktop wallpaper keeps rendering at the configured frame rate acr
 
 ## Choose a display
 
-Without `--display`, macOS uses the primary display and Wayland lets the compositor choose. Each process displays one wallpaper on one display.
+Without `--display`, macOS and X11 use the primary display and Wayland lets the compositor choose. Each process displays one wallpaper on one display.
 
-On Wayland, pass a display name:
+On Wayland or X11, pass a display name. On X11, use `xrandr --query` to find the active output names.
 
 ```sh
 rxwpe /path/to/wallpaper --display DP-1

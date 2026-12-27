@@ -18,6 +18,7 @@ bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+x11-dl = "2"
 wayland-client = "0.31"
 smithay-client-toolkit = { version = "0.19", default-features = false }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }

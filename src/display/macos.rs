@@ -9,7 +9,10 @@ use self::{
     pictures::Pictures,
     spaces::{Desktop, SpaceId, Spaces},
 };
-use super::{FrameRequest, OutputOptions, Presenter, window::Target};
+use super::{
+    OutputOptions, Presenter,
+    window::{Output, Target},
+};
 use crate::render::{Frame, Gpu};
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
@@ -44,18 +47,18 @@ unsafe extern "C" {
     fn CGWindowLevelForKey(key: u32) -> i32;
 }
 
-pub(crate) fn run<F>(options: OutputOptions, render: F) -> Result<()>
-where
-    F: FnMut(&Gpu, FrameRequest) -> Result<Option<Frame>> + 'static,
-{
-    super::window::run(options, render)
-}
-
-pub(crate) fn configure_event_loop(builder: &mut EventLoopBuilder<()>) {
+pub(super) fn configure_event_loop(builder: &mut EventLoopBuilder<()>) {
     builder
         .with_activation_policy(ActivationPolicy::Accessory)
         .with_activate_ignoring_other_apps(false)
         .with_default_menu(false);
+}
+
+pub(super) fn create_output(
+    event_loop: &ActiveEventLoop,
+    options: &OutputOptions,
+) -> Result<Output> {
+    DesktopDisplay::new(event_loop, options).map(Output::Desktop)
 }
 
 fn screen_for(monitor: &MonitorHandle) -> Result<Retained<NSScreen>> {
@@ -157,7 +160,7 @@ pub(super) struct DesktopDisplay {
 }
 
 impl DesktopDisplay {
-    pub(super) fn new(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Self> {
+    fn new(event_loop: &ActiveEventLoop, options: &OutputOptions) -> Result<Self> {
         let monitor = select_monitor(event_loop, options.display.as_deref())?;
         let monitor_id = monitor.native_id();
         let screen = screen_for(&monitor)?;
