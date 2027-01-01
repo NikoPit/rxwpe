@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    io::{ErrorKind, Read},
+    io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -8,16 +8,17 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use crate::render::{YuvColor, i420_len};
 
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const STDERR_LIMIT: usize = 16 * 1024;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The hardware decoder tried before software decoding, and disabled for the
 /// rest of the session once FFmpeg rejects it.
@@ -119,35 +120,38 @@ impl VideoDecoder {
                     || frame_number - *number > (self.info.decode_rate * 2.0) as u64
             }
         };
+        let seconds = frame_number as f64 / self.info.decode_rate;
+        let seek = self
+            .info
+            .duration
+            .map_or(seconds, |duration| seconds % duration.as_secs_f64());
         if restart || self.stream.is_none() {
             // Kill the previous process before starting another one.
-            self.start_stream(frame_number)?;
+            self.start_stream(frame_number, seek)?;
         }
         loop {
-            let received = {
-                let stream = self.stream.as_mut().expect("stream was created");
-                stream.next()
-            };
-            let frame = match received {
-                Ok(frame) => frame,
+            let stream = self.stream.as_mut().expect("stream was created");
+            let number = stream.next_frame;
+            let frame = match stream.next() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    // Finish decoding after the seek, then let FFmpeg loop from the
+                    // beginning. Keep timestamps on the same playback clock.
+                    self.start_stream(number, 0.)?;
+                    continue;
+                }
                 Err(error) => match self.hardware.take() {
                     // A hardware decoder can refuse a single stream even when the
                     // platform supports it. Restart once in software rather than
                     // failing the wallpaper.
                     Some(hardware) => {
                         eprintln!("warning: {hardware} decoding failed, using software: {error}");
-                        self.start_stream(frame_number)?;
+                        self.start_stream(frame_number, seek)?;
                         continue;
                     }
                     None => return Err(error),
                 },
             };
-            let number = self
-                .stream
-                .as_ref()
-                .expect("stream exists while decoding")
-                .next_frame
-                - 1;
             self.current = Some((number, frame.clone()));
             if number >= frame_number {
                 return Ok(frame);
@@ -155,14 +159,14 @@ impl VideoDecoder {
         }
     }
 
-    /// Replaces the running stream, with FFmpeg seeking to `first_frame`.
-    fn start_stream(&mut self, first_frame: u64) -> Result<()> {
+    fn start_stream(&mut self, first_frame: u64, seek: f64) -> Result<()> {
         self.stream = None;
         self.stream = Some(DecodeStream::start(
             &self.path,
             &self.info,
             self.hardware,
             first_frame,
+            seek,
         )?);
         Ok(())
     }
@@ -287,6 +291,7 @@ struct DecodeStream {
     stderr: Arc<Mutex<VecDeque<u8>>>,
     next_frame: u64,
     info: VideoInfo,
+    looping: bool,
 }
 
 impl DecodeStream {
@@ -295,11 +300,9 @@ impl DecodeStream {
         info: &VideoInfo,
         hardware: Option<&str>,
         first_frame: u64,
+        seek: f64,
     ) -> Result<Self> {
-        let seconds = first_frame as f64 / info.decode_rate;
-        let seek = info
-            .duration
-            .map_or(seconds, |duration| seconds % duration.as_secs_f64());
+        let looping = seek == 0.;
         let mut command = Command::new("ffmpeg");
         command.args([
             "-nostdin",
@@ -313,32 +316,29 @@ impl DecodeStream {
             // An input option, so it has to precede the file it decodes.
             command.args(["-hwaccel", hardware]);
         }
-        command
-            .args([
-                "-stream_loop",
-                "-1",
-                "-ss",
-                &format!("{seek:.9}"),
-                "-noautorotate",
-                "-i",
-            ])
-            .arg(path)
-            .args([
-                "-map",
-                "0:v:0",
-                "-an",
-                "-sn",
-                "-dn",
-                "-vf",
-                &format!("fps={:.12}", info.decode_rate),
-                "-pix_fmt",
-                "yuv420p",
-                "-threads",
-                "2",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ]);
+        // Combining an input seek with indefinite looping can stall at EOF,
+        // especially when the seek leaves very few frames before the boundary.
+        if looping {
+            command.args(["-stream_loop", "-1"]);
+        } else {
+            command.args(["-ss", &format!("{seek:.9}")]);
+        }
+        command.args(["-noautorotate", "-i"]).arg(path).args([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            &format!("fps={:.12}", info.decode_rate),
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            "2",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -366,23 +366,20 @@ impl DecodeStream {
         let (sender, receiver) = mpsc::sync_channel(2);
         let reader = thread::spawn(move || {
             loop {
-                let mut frame = vec![0; bytes];
-                match stdout.read_exact(&mut frame) {
-                    Ok(()) => {
+                let mut frame = Vec::with_capacity(bytes);
+                let error = match stdout.by_ref().take(bytes as u64).read_to_end(&mut frame) {
+                    Ok(0) => break,
+                    Ok(count) if count == bytes => {
                         if sender.send(Ok(Arc::from(frame))).is_err() {
                             break;
                         }
+                        continue;
                     }
-                    Err(error) => {
-                        let message = if error.kind() == ErrorKind::UnexpectedEof {
-                            "FFmpeg stopped before producing a complete frame".to_owned()
-                        } else {
-                            format!("reading FFmpeg output failed: {error}")
-                        };
-                        let _ = sender.send(Err(message));
-                        break;
-                    }
-                }
+                    Ok(_) => "FFmpeg stopped before producing a complete frame".to_owned(),
+                    Err(error) => format!("reading FFmpeg output failed: {error}"),
+                };
+                let _ = sender.send(Err(error));
+                break;
             }
         });
         Ok(Self {
@@ -393,15 +390,18 @@ impl DecodeStream {
             stderr,
             next_frame: first_frame,
             info: info.clone(),
+            looping,
         })
     }
 
-    fn next(&mut self) -> Result<DecodedFrame> {
+    /// Returns `None` after an FFmpeg process used for a seek exits successfully.
+    fn next(&mut self) -> Result<Option<DecodedFrame>> {
+        let deadline = Instant::now() + FRAME_TIMEOUT;
         let received = self
             .receiver
             .as_ref()
             .expect("receiver exists while decoding")
-            .recv_timeout(Duration::from_secs(15));
+            .recv_timeout(FRAME_TIMEOUT);
         let planes = match received {
             Ok(Ok(frame)) => frame,
             Ok(Err(error)) => bail!("{error}: {}", self.error_log()),
@@ -410,17 +410,41 @@ impl DecodeStream {
                 self.error_log()
             ),
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(anyhow!("FFmpeg frame reader stopped: {}", self.error_log()));
+                let status = loop {
+                    if let Some(status) = self.child.try_wait().context("wait for FFmpeg")? {
+                        break status;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    ensure!(
+                        !remaining.is_zero(),
+                        "FFmpeg did not exit after closing its output"
+                    );
+                    thread::sleep(remaining.min(Duration::from_millis(10)));
+                };
+                if let Some(reader) = self.stderr_reader.take() {
+                    let _ = reader.join();
+                }
+                ensure!(
+                    status.success(),
+                    "FFmpeg failed ({status}): {}",
+                    self.error_log()
+                );
+                ensure!(
+                    !self.looping,
+                    "looping FFmpeg stream ended: {}",
+                    self.error_log()
+                );
+                return Ok(None);
             }
         };
         let timestamp = Duration::from_secs_f64(self.next_frame as f64 / self.info.decode_rate);
         self.next_frame += 1;
-        Ok(DecodedFrame {
+        Ok(Some(DecodedFrame {
             width: self.info.width,
             height: self.info.height,
             timestamp,
             planes,
-        })
+        }))
     }
 
     fn error_log(&self) -> String {
@@ -480,6 +504,9 @@ mod tests {
                 (0.75, false),
                 (1.25, true),
                 (30.75, false),
+                (31.0, true),
+                (31.25, true),
+                (31.5, false),
                 (0.0, true),
             ] {
                 let frame = decoder.frame_at(Duration::from_secs_f64(seconds))?;
@@ -495,6 +522,12 @@ mod tests {
                     "expected {} chroma, got {dominant:?}",
                     if red { "red" } else { "blue" }
                 );
+                assert_eq!(frame.timestamp, Duration::from_secs_f64(seconds));
+                // A seek near EOF must hand off to a fresh looping process
+                // instead of asking the process that ran the seek to loop.
+                if matches!(seconds, 30.75 | 31.0) {
+                    assert_eq!(decoder.stream.as_ref().unwrap().looping, seconds == 31.0);
+                }
             }
             Ok(())
         })();
